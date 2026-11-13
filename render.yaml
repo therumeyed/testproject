@@ -5,6 +5,8 @@ envVarGroups:
         value: Melbourne Airport
       - key: APIFY_TOKEN
         sync: false
+      - key: APIFY_REDDIT_SESSION_TOKEN
+        sync: false
       - key: APIFY_REDDIT_SUBREDDITS
         value: melbourne,australia
       - key: APIFY_GOOGLE_PLACE_IDS

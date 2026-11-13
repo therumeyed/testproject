@@ -20,12 +20,24 @@ async function fetchMentions(sinceDate) {
     console.log('[reddit] skipped: APIFY_TOKEN not set');
     return [];
   }
+  // Reddit now requires logged-in access for this actor (as of its Nov
+  // 2026 rebuild) -- anonymous scraping started failing with
+  // "input.sessionToken is required". Use a dedicated Reddit account's
+  // session cookie, not a personal one (the actor's own docs warn Reddit
+  // could flag/block an account used this way). The cookie can expire or
+  // be invalidated (e.g. logging that account out), so this may need
+  // periodic refreshing -- not a one-time setup.
+  if (!process.env.APIFY_REDDIT_SESSION_TOKEN) {
+    console.log('[reddit] skipped: APIFY_REDDIT_SESSION_TOKEN not set (Reddit now requires an authenticated session -- see README)');
+    return [];
+  }
 
   const query = process.env.SEARCH_QUERY || 'Melbourne Airport';
   const startUrls = subreddits().map((sub) => ({ url: `https://www.reddit.com/r/${sub}/new/` }));
 
   const items = await runActor(ACTOR_ID, {
     startUrls,
+    sessionToken: process.env.APIFY_REDDIT_SESSION_TOKEN,
     maxItems: 60,
     maxPostCount: 30,
     maxComments: 0,
