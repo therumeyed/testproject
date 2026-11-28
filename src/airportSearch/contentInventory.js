@@ -67,13 +67,14 @@ function compareValues(a, b) {
 // afterward whether to paginate (the UI table) or take the whole filtered
 // set as-is (CSV export), so "export everything filtered" can never drift
 // from what the table actually shows.
-function queryInventory(records, crawlDate, { q, directory, statusCode, indexability, sortBy, sortDir } = {}) {
+function queryInventory(records, crawlDate, { q, directory, statusCode, indexability, contentType, sortBy, sortDir } = {}) {
   let rows = records.map((r) => toInventoryRow(r, crawlDate));
   rows = rows.filter((row) =>
     matchesQuery(row, q) &&
     matchesDirectory(row, directory) &&
     (!statusCode || String(row.statusCode) === String(statusCode)) &&
-    (!indexability || row.indexability === indexability)
+    (!indexability || row.indexability === indexability) &&
+    (!contentType || row.contentType === contentType)
   );
   const field = COLUMNS.includes(sortBy) ? sortBy : 'url';
   const dir = sortDir === 'desc' ? -1 : 1;

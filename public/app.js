@@ -46,6 +46,9 @@ const state = {
   pageSize: 20,
   density: 'comfortable',
   trendMode: 'volume',
+  waViewMode: 'indexable',
+  ciViewMode: 'indexable',
+  ciContentType: '',
   analytics: null,
   mentionsResp: null,
   wordCloud: null,
@@ -1010,10 +1013,14 @@ async function wiExportCsv() {
 // relationships; URL nesting is just URL nesting.
 // ---------------------------------------------------------------------
 
+const WA_FOLDER_ICON = '<span class="wa-icon wa-icon-folder"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg></span>';
+const WA_PAGE_ICON = '<span class="wa-icon wa-icon-page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5"/></svg></span>';
+
 async function waLoad() {
   document.getElementById('waBody').hidden = true;
   document.getElementById('waEmptyNoCrawl').hidden = true;
-  state.waData = await fetch('/api/airport-search/architecture').then((r) => r.json());
+  state.waViewMode = state.waViewMode || 'indexable';
+  state.waData = await fetch(`/api/airport-search/architecture?mode=${encodeURIComponent(state.waViewMode)}`).then((r) => r.json());
   state.waExpandedPaths = state.waExpandedPaths || new Set();
   state.waView = state.waView || 'tree';
   state.waCurrentDir = state.waCurrentDir || '/';
@@ -1062,6 +1069,8 @@ function waRender() {
   document.getElementById('waUniqueGroups').textContent = stats.uniqueCanonicalGroups.toLocaleString();
   document.getElementById('waDirCount').textContent = stats.directoryCount.toLocaleString();
   document.getElementById('waMaxDepth').textContent = stats.maxFolderDepth;
+  document.getElementById('waUniqueGroupsLabel').textContent = state.waData.uniqueGroupsLabel || 'Unique Website Pages';
+  document.querySelectorAll('#waViewMode button[data-viewmode]').forEach((b) => b.classList.toggle('on', b.dataset.viewmode === state.waViewMode));
 
   document.querySelectorAll('.seg button[data-waview]').forEach((b) => b.classList.toggle('on', b.dataset.waview === state.waView));
   document.getElementById('waTreeView').hidden = state.waView !== 'tree';
@@ -1093,6 +1102,7 @@ function waRenderTreeNode(node, isRoot) {
     return node.directPages.map((p) => `
       <div class="wa-tree-row">
         <span class="wa-caret"></span>
+        ${WA_PAGE_ICON}
         <a class="wa-page-name" href="${escapeHtml(p.url)}" target="_blank" rel="noopener">${escapeHtml(p.url.replace(/^https?:\/\//, ''))}</a>
         <span class="wa-counts">${p.statusCode ? `<span>${p.statusCode}</span>` : ''}${p.indexability ? `<span>${escapeHtml(p.indexability)}</span>` : ''}</span>
       </div>`).join('');
@@ -1104,23 +1114,51 @@ function waRenderTreeNode(node, isRoot) {
   const rowHtml = isRoot ? '' : `
     <div class="wa-tree-row" data-dirpath="${escapeHtml(node.path)}">
       <span class="wa-caret">${caret}</span>
+      ${WA_FOLDER_ICON}
       <span class="wa-name">${escapeHtml(node.name)}/</span>
       <span class="wa-counts"><span>${node.urlCount} URL${node.urlCount === 1 ? '' : 's'}</span><span>${node.pageGroupCount} page${node.pageGroupCount === 1 ? '' : 's'}</span></span>
     </div>`;
   let childrenHtml = '';
   if (expanded) {
-    const pagesHtml = node.directPages.map((p) => `
-      <div class="wa-tree-row">
-        <span class="wa-caret"></span>
-        <a class="wa-page-name" href="${escapeHtml(p.url)}" target="_blank" rel="noopener">${escapeHtml(p.url.replace(/^https?:\/\//, ''))}</a>
-        <span class="wa-counts">${p.statusCode ? `<span>${p.statusCode}</span>` : ''}${p.indexability ? `<span>${escapeHtml(p.indexability)}</span>` : ''}</span>
-      </div>`).join('');
-    const dirsHtml = node.children
-      .filter((c) => isRoot || waNodeOrDescendantMatches(c))
-      .map((c) => waRenderTreeNode(c, false)).join('');
-    childrenHtml = `<div class="wa-tree-children">${pagesHtml}${dirsHtml}</div>`;
+    // Only real subdirectories render as directory rows here; a leaf child
+    // (no deeper URLs under it) isn't a folder -- its page(s) are folded
+    // into this level's own pages group instead, alongside node.directPages,
+    // so leaf URLs never get treated as directories.
+    const subdirs = node.children.filter((c) => c.children.length > 0 && (isRoot || waNodeOrDescendantMatches(c)));
+    const leafChildren = node.children.filter((c) => c.children.length === 0 && (isRoot || waNodeOrDescendantMatches(c)));
+    const allPagesHere = node.directPages.concat(leafChildren.flatMap((c) => c.directPages));
+    const dirsHtml = subdirs.map((c) => waRenderTreeNode(c, false)).join('');
+    const pagesGroupHtml = waRenderPagesGroup(node.path, allPagesHere);
+    childrenHtml = `<div class="wa-tree-children">${dirsHtml}${pagesGroupHtml}</div>`;
   }
   return rowHtml + childrenHtml;
+}
+
+// Pages directly inside a directory (this level's own URLs, plus any leaf
+// "directories" that are really just single pages) are grouped into one
+// collapsible section after that directory's subfolders, so a directory
+// with hundreds of direct pages doesn't make the tree unreadable.
+function waRenderPagesGroup(parentPath, pages) {
+  if (!pages.length) return '';
+  const key = `pagesgroup:${parentPath}`;
+  const filtering = !!(state.waDirFilterText || '').trim();
+  const expanded = filtering || state.waExpandedPaths.has(key);
+  const caret = expanded ? '▾' : '▸';
+  const rowHtml = `
+    <div class="wa-tree-row wa-pagesgroup" data-pagesgroup="${escapeHtml(key)}">
+      <span class="wa-caret">${caret}</span>
+      ${WA_PAGE_ICON}
+      <span class="wa-name">Pages (${pages.length})</span>
+    </div>`;
+  if (!expanded) return rowHtml;
+  const pagesHtml = pages.map((p) => `
+    <div class="wa-tree-row">
+      <span class="wa-caret"></span>
+      ${WA_PAGE_ICON}
+      <a class="wa-page-name" href="${escapeHtml(p.url)}" target="_blank" rel="noopener">${escapeHtml(p.url.replace(/^https?:\/\//, ''))}</a>
+      <span class="wa-counts">${p.statusCode ? `<span>${p.statusCode}</span>` : ''}${p.indexability ? `<span>${escapeHtml(p.indexability)}</span>` : ''}</span>
+    </div>`).join('');
+  return rowHtml + `<div class="wa-tree-children">${pagesHtml}</div>`;
 }
 
 function waRenderDirSize() {
@@ -1193,12 +1231,12 @@ function waRenderDirDetail() {
 // ---------------------------------------------------------------------
 
 const CI_COLUMN_LABELS = {
-  url: 'URL', title: 'Title', h1: 'H1', metaDescription: 'Meta description', directory: 'Directory',
+  url: 'Page', h1: 'H1', metaDescription: 'Meta description', directory: 'Directory',
   statusCode: 'Status code', indexability: 'Indexability', indexabilityStatus: 'Indexability status',
   canonicalUrl: 'Canonical URL', wordCount: 'Word count', crawlDepth: 'Crawl depth',
   internalInlinks: 'Internal inlinks', contentType: 'Content type', crawlDate: 'Crawl date'
 };
-const CI_DEFAULT_VISIBLE = ['url', 'title', 'directory', 'statusCode', 'indexability', 'wordCount', 'crawlDepth', 'internalInlinks', 'crawlDate'];
+const CI_DEFAULT_VISIBLE = ['url', 'statusCode', 'indexability', 'crawlDepth'];
 
 function ciQueryString(extra) {
   const p = new URLSearchParams();
@@ -1206,6 +1244,8 @@ function ciQueryString(extra) {
   if (state.ciDirectory) p.set('directory', state.ciDirectory);
   if (state.ciStatusCode) p.set('statusCode', state.ciStatusCode);
   if (state.ciIndexability) p.set('indexability', state.ciIndexability);
+  if (state.ciContentType) p.set('contentType', state.ciContentType);
+  p.set('mode', state.ciViewMode || 'indexable');
   p.set('sortBy', state.ciSortBy);
   p.set('sortDir', state.ciSortDir);
   Object.entries(extra || {}).forEach(([k, v]) => p.set(k, v));
@@ -1214,6 +1254,7 @@ function ciQueryString(extra) {
 
 async function ciLoad() {
   if (!state.ciVisibleColumns) state.ciVisibleColumns = new Set(CI_DEFAULT_VISIBLE);
+  state.ciViewMode = state.ciViewMode || 'indexable';
   state.ciSortBy = state.ciSortBy || 'url';
   state.ciSortDir = state.ciSortDir || 'asc';
   state.ciPage = 1;
@@ -1239,6 +1280,7 @@ function ciRender() {
   noCrawl.hidden = true;
   body.hidden = false;
 
+  document.querySelectorAll('#ciViewMode button[data-viewmode]').forEach((b) => b.classList.toggle('on', b.dataset.viewmode === state.ciViewMode));
   ciPopulateFacets(data.facets);
   document.getElementById('ciCount').textContent = `${data.totalCount.toLocaleString()} matching URL${data.totalCount === 1 ? '' : 's'}`;
   ciRenderColumnsMenu();
@@ -1258,6 +1300,11 @@ function ciPopulateFacets(facets) {
     indexSelect.insertAdjacentHTML('beforeend', facets.indexabilityValues.map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join(''));
     indexSelect.dataset.populated = 'true';
   }
+  const contentTypeSelect = document.getElementById('ciContentType');
+  if (contentTypeSelect.dataset.populated !== 'true') {
+    contentTypeSelect.insertAdjacentHTML('beforeend', facets.contentTypes.map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join(''));
+    contentTypeSelect.dataset.populated = 'true';
+  }
 }
 
 function ciRenderColumnsMenu() {
@@ -1269,11 +1316,15 @@ function ciRenderColumnsMenu() {
   menu.dataset.built = 'true';
 }
 
-function ciFormatCell(col, value) {
+function ciFormatCell(col, value, row) {
   const unavailable = '<span class="unavailable">Not available</span>';
+  if (col === 'url') {
+    const titleHtml = row.title ? `<div class="ci-title">${escapeHtml(row.title)}</div>` : '';
+    return `<div class="ci-page-cell">${titleHtml}<a class="ci-url" href="${escapeHtml(value)}" target="_blank" rel="noopener">${escapeHtml(value)}</a></div>`;
+  }
   if (value === null || value === undefined || value === '') return unavailable;
   if (col === 'crawlDate') return escapeHtml(formatCrawlDate(value));
-  if (col === 'url' || col === 'canonicalUrl') return `<a href="${escapeHtml(value)}" target="_blank" rel="noopener">${escapeHtml(value)}</a>`;
+  if (col === 'canonicalUrl') return `<a href="${escapeHtml(value)}" target="_blank" rel="noopener">${escapeHtml(value)}</a>`;
   return escapeHtml(String(value));
 }
 
@@ -1287,7 +1338,7 @@ function ciRenderTable(data) {
   }).join('');
   const tbody = document.getElementById('ciTableBody');
   tbody.innerHTML = (data.results || []).map((row) => `
-    <tr>${cols.map((c) => `<td>${ciFormatCell(c, row[c])}</td>`).join('')}</tr>
+    <tr>${cols.map((c) => `<td>${ciFormatCell(c, row[c], row)}</td>`).join('')}</tr>
   `).join('') || `<tr><td colspan="${cols.length}" style="text-align:center;color:var(--muted);padding:20px;">No URLs match these filters.</td></tr>`;
 }
 
@@ -1377,8 +1428,9 @@ async function wiLoadCrawlHistory() {
     <td>${c.pages_count}</td>
     <td>${c.skipped_count}</td>
     <td>${c.unresolved_count}</td>
+    <td>${c.metadata_count > 0 ? `${c.metadata_count.toLocaleString()} row${c.metadata_count === 1 ? '' : 's'}` : '<span class="unavailable">None included</span>'}</td>
     <td>${new Date(c.created_at).toLocaleString('en-AU', { timeZone: 'Australia/Melbourne', dateStyle: 'medium', timeStyle: 'short' })}</td>
-  </tr>`).join('') || '<tr><td colspan="6" style="color:var(--muted);text-align:center;padding:16px;">No crawls uploaded yet.</td></tr>';
+  </tr>`).join('') || '<tr><td colspan="7" style="color:var(--muted);text-align:center;padding:16px;">No crawls uploaded yet.</td></tr>';
 
   const staged = (data.crawls || []).find((c) => c.status === 'staged');
   if (staged) wiShowValidationSummary(staged); else document.getElementById('wiValidationSummary').hidden = true;
@@ -1399,6 +1451,28 @@ function wiShowValidationSummary(crawl) {
     reasonsEl.innerHTML = reasons.map((r) => `<div>Row ${r.row}${r.url ? ` (${escapeHtml(r.url)})` : ''}: ${escapeHtml(r.reason)}</div>`).join('');
   } else {
     reasonsEl.hidden = true;
+  }
+
+  const noneEl = document.getElementById('wiMetadataNone');
+  const rowsEl = document.getElementById('wiMetadataRows');
+  const warningsEl = document.getElementById('wiMetadataWarnings');
+  if (crawl.metadata_count > 0) {
+    noneEl.hidden = true;
+    rowsEl.hidden = false;
+    document.getElementById('vMetadataCount').textContent = crawl.metadata_count.toLocaleString();
+    document.getElementById('vMetadataUnmatched').textContent = crawl.metadata_unmatched_count.toLocaleString();
+    document.getElementById('vContentWithoutMetadata').textContent = crawl.content_without_metadata_count.toLocaleString();
+    document.getElementById('vMetadataCrawlDate').textContent = crawl.metadata_crawl_date ? formatCrawlDate(crawl.metadata_crawl_date) : 'Not available';
+  } else {
+    noneEl.hidden = false;
+    rowsEl.hidden = true;
+  }
+  const warnings = crawl.metadata_warnings;
+  if (Array.isArray(warnings) && warnings.length > 0) {
+    warningsEl.hidden = false;
+    warningsEl.innerHTML = warnings.map((w) => `<div>${escapeHtml(w)}</div>`).join('');
+  } else {
+    warningsEl.hidden = true;
   }
 }
 
@@ -1490,7 +1564,24 @@ function wireWebsiteIntelligenceEvents() {
     window.location.href = '/api/airport-search/architecture/export?dir=' + encodeURIComponent('/');
   });
 
+  document.querySelectorAll('#waViewMode button[data-viewmode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (state.waViewMode === btn.dataset.viewmode) return;
+      state.waViewMode = btn.dataset.viewmode;
+      state.waExpandedPaths = new Set();
+      state.waCurrentDir = '/';
+      waLoad();
+    });
+  });
+
   document.getElementById('waTree').addEventListener('click', (e) => {
+    const pagesRow = e.target.closest('.wa-tree-row[data-pagesgroup]');
+    if (pagesRow) {
+      const key = pagesRow.dataset.pagesgroup;
+      if (state.waExpandedPaths.has(key)) state.waExpandedPaths.delete(key); else state.waExpandedPaths.add(key);
+      waRender();
+      return;
+    }
     const row = e.target.closest('.wa-tree-row[data-dirpath]');
     if (!row) return;
     const path = row.dataset.dirpath;
@@ -1566,14 +1657,38 @@ function wireWebsiteIntelligenceEvents() {
     state.ciPage = 1;
     ciFetch();
   });
+  document.getElementById('ciContentType').addEventListener('change', (e) => {
+    state.ciContentType = e.target.value;
+    state.ciPage = 1;
+    ciFetch();
+  });
   document.getElementById('ciClearBtn').addEventListener('click', () => {
-    state.ciQuery = ''; state.ciDirectory = ''; state.ciStatusCode = ''; state.ciIndexability = '';
+    state.ciQuery = ''; state.ciDirectory = ''; state.ciStatusCode = ''; state.ciIndexability = ''; state.ciContentType = '';
     document.getElementById('ciQuery').value = '';
     document.getElementById('ciDirectory').value = '';
     document.getElementById('ciStatusCode').value = '';
     document.getElementById('ciIndexability').value = '';
+    document.getElementById('ciContentType').value = '';
     state.ciPage = 1;
     ciFetch();
+  });
+
+  document.querySelectorAll('#ciViewMode button[data-viewmode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (state.ciViewMode === btn.dataset.viewmode) return;
+      state.ciViewMode = btn.dataset.viewmode;
+      // A mode switch changes which facet values even exist (e.g. no
+      // "application/javascript" content type in Indexable Pages), so a
+      // filter selected under the old mode must be cleared rather than
+      // silently carried over and zeroing out results in the new one.
+      state.ciStatusCode = ''; state.ciIndexability = ''; state.ciContentType = '';
+      ['ciStatusCode', 'ciIndexability', 'ciContentType'].forEach((id) => {
+        const select = document.getElementById(id);
+        select.innerHTML = '<option value="">All</option>';
+        select.dataset.populated = 'false';
+      });
+      ciLoad();
+    });
   });
 
   document.getElementById('ciTableHead').addEventListener('click', (e) => {

@@ -413,19 +413,30 @@ async function search(q, { limit = 20 } = {}) {
        SELECT p.url, p.canonical_url, p.title, p.headings,
               c.site, c.crawl_date,
               COALESCE(NULLIF(p.canonical_url, ''), p.url) AS group_key,
+              (p.canonical_url IS NULL OR p.canonical_url = '' OR p.canonical_url = p.url) AS is_canonical_self,
+              (m.indexability IS NULL OR m.indexability = 'Indexable') AS is_indexable,
               (p.title_heading_vector @@ query) AS matched_in_title,
               ts_rank(p.search_vector, query) AS rank,
               ts_headline('english', p.body_text, query,
                 'StartSel=<mark>, StopSel=</mark>, MaxFragments=1, MaxWords=35, MinWords=15') AS snippet
        FROM airport_search.pages p
        JOIN airport_search.crawls c ON c.id = p.crawl_id AND c.status = 'published'
+       LEFT JOIN airport_search.page_metadata m ON m.crawl_id = p.crawl_id AND m.url = p.url
        CROSS JOIN websearch_to_tsquery('english', $1) query
        WHERE p.search_vector @@ query
      ),
      best AS (
+       -- Within a canonical-duplicate group, the URL shown to the searcher
+       -- should be the real, visitor-facing page -- the verified canonical
+       -- + indexable one -- not just whichever duplicate happened to rank
+       -- highest. This only chooses among rows already in "ranked", i.e.
+       -- URLs whose own content already matched the query above, so the
+       -- snippet shown always comes from the URL it's attributed to; a
+       -- crawl with no page_metadata ingested (is_indexable always true)
+       -- falls back to the original relevance-only ordering untouched.
        SELECT DISTINCT ON (group_key) *
        FROM ranked
-       ORDER BY group_key, matched_in_title DESC, rank DESC
+       ORDER BY group_key, (is_canonical_self AND is_indexable) DESC, is_indexable DESC, matched_in_title DESC, rank DESC
      )
      SELECT best.url, best.canonical_url AS "canonicalUrl", best.title, best.site,
             best.crawl_date AS "crawlDate", best.matched_in_title AS "matchedInTitle",

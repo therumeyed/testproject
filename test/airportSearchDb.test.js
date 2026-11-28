@@ -99,6 +99,40 @@ describe('airport_search crawl generations (DB-backed)', { skip }, () => {
     assert.deepEqual(results[0].groupUrls.sort(), ['https://example.com/', 'https://www.example.com/']);
   });
 
+  test('canonical-duplicate grouping prefers the verified canonical + indexable URL as the result shown, even when a non-canonical duplicate ranks higher', async () => {
+    const crawlId = await stagePublishedCrawl({
+      pages: [
+        // The non-canonical duplicate matches more strongly (title match) --
+        // under pure relevance ordering it would win -- but it's the bare,
+        // non-indexable, canonicalized copy, not the real page.
+        { url: 'https://example.com/parking-promo', canonicalUrl: 'https://www.example.com/parking', title: 'Parking', headings: '', bodyText: 'a single mention' },
+        { url: 'https://www.example.com/parking', canonicalUrl: 'https://www.example.com/parking', title: 'Airport info', headings: '', bodyText: 'parking parking parking parking parking' }
+      ]
+    });
+    await db.insertPageMetadata({ crawlId, url: 'https://example.com/parking-promo', statusCode: 200, indexability: 'Non-Indexable', canonicalUrl: 'https://www.example.com/parking' });
+    await db.insertPageMetadata({ crawlId, url: 'https://www.example.com/parking', statusCode: 200, indexability: 'Indexable', canonicalUrl: 'https://www.example.com/parking' });
+
+    const { results } = await db.search('parking');
+    assert.equal(results.length, 1);
+    assert.equal(results[0].url, 'https://www.example.com/parking');
+    assert.deepEqual(results[0].groupUrls.sort(), ['https://example.com/parking-promo', 'https://www.example.com/parking']);
+  });
+
+  test('canonical-duplicate grouping falls back to relevance ordering when no page_metadata exists for the crawl (no indexability signal)', async () => {
+    await stagePublishedCrawl({
+      pages: [
+        { url: 'https://example.com/a', canonicalUrl: 'https://example.com/b', title: 'Unrelated', headings: '', bodyText: 'parking parking parking parking parking' },
+        { url: 'https://example.com/b', canonicalUrl: 'https://example.com/b', title: 'Unrelated', headings: '', bodyText: 'a single mention of parking' }
+      ]
+    });
+    const { results } = await db.search('parking');
+    assert.equal(results.length, 1);
+    // https://example.com/b is canonical-self, so it still wins even without
+    // metadata (is_indexable defaults true for everyone, so the tie-break
+    // falls to is_canonical_self).
+    assert.equal(results[0].url, 'https://example.com/b');
+  });
+
   test('title/heading matches are ranked strictly ahead of body-only matches', async () => {
     await stagePublishedCrawl({
       pages: [

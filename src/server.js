@@ -18,6 +18,7 @@ const airportSearchDb = require('./airportSearch/db');
 const { stageUpload } = require('./airportSearch/ingest');
 const { buildDirectoryTree, serializeTree, flattenDirectories, collectPagesUnderDirectory } = require('./airportSearch/siteArchitecture');
 const { queryInventory, paginate, COLUMNS: INVENTORY_COLUMNS } = require('./airportSearch/contentInventory');
+const { applyViewMode, statLabelForUniqueGroups } = require('./airportSearch/viewModes');
 
 const app = express();
 // The Website Architecture tree (src/airportSearch/siteArchitecture.js) can
@@ -161,20 +162,25 @@ app.get('/api/airport-search/architecture', async (req, res) => {
   const found = await getPublishedCrawlUniverse();
   if (!found) return res.json({ ok: true, hasPublishedCrawl: false });
   const { crawl, universe } = found;
-  const { root, unparseable } = buildDirectoryTree(universe);
+  const { mode, records } = applyViewMode(universe, req.query.mode);
+  const { root, unparseable } = buildDirectoryTree(records);
   const { stats, tree } = serializeTree(root, unparseable);
   const directories = flattenDirectories(tree).map(({ children, ...d }) => d); // drop nested children, keep per-dir stats
-  res.json({ ok: true, hasPublishedCrawl: true, crawlDate: crawl.crawl_date, stats, tree, directories });
+  res.json({
+    ok: true, hasPublishedCrawl: true, crawlDate: crawl.crawl_date, mode,
+    uniqueGroupsLabel: statLabelForUniqueGroups(mode), stats, tree, directories
+  });
 });
 
 // CSV of every URL within a selected directory (and its descendants) --
-// `dir` defaults to the root, i.e. every crawled URL.
+// `dir` defaults to the root, i.e. every crawled URL in the given mode.
 app.get('/api/airport-search/architecture/export', async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   const found = await getPublishedCrawlUniverse();
   if (!found) return res.status(400).json({ error: 'no published crawl to export from' });
   const dir = req.query.dir || '/';
-  const { root, unparseable } = buildDirectoryTree(found.universe);
+  const { records } = applyViewMode(found.universe, req.query.mode);
+  const { root, unparseable } = buildDirectoryTree(records);
   const { tree } = serializeTree(root, unparseable);
   const pages = collectPagesUnderDirectory(tree, dir);
   if (pages === null) return res.status(404).json({ error: `directory not found: ${dir}` });
@@ -193,27 +199,30 @@ app.get('/api/airport-search/inventory', async (req, res) => {
   const found = await getPublishedCrawlUniverse();
   if (!found) return res.json({ ok: true, hasPublishedCrawl: false, totalCount: 0, results: [] });
   const { crawl, universe } = found;
+  const { mode, records } = applyViewMode(universe, req.query.mode);
   const filters = {
     q: (req.query.q || '').trim(),
     directory: req.query.directory || '',
     statusCode: req.query.statusCode || '',
     indexability: req.query.indexability || '',
+    contentType: req.query.contentType || '',
     sortBy: req.query.sortBy || 'url',
     sortDir: req.query.sortDir === 'desc' ? 'desc' : 'asc'
   };
   const page = Math.max(1, Number(req.query.page) || 1);
   const pageSize = Math.min(Math.max(Number(req.query.pageSize) || 50, 1), 500);
-  const filtered = queryInventory(universe, crawl.crawl_date, filters);
+  const filtered = queryInventory(records, crawl.crawl_date, filters);
   const results = paginate(filtered, page, pageSize);
-  // Scoped to the whole universe, not the current filter, so the status-
-  // code/indexability dropdowns always offer every real option regardless
-  // of what's currently selected.
-  const statusCodes = [...new Set(universe.map((r) => r.statusCode).filter((v) => v != null))].sort((a, b) => a - b);
-  const indexabilityValues = [...new Set(universe.map((r) => r.indexability).filter(Boolean))].sort();
+  // Scoped to the current view mode's record set (not the other filters),
+  // so the dropdowns always offer every real option for what's actually
+  // visible in this mode, without being narrowed by e.g. a status filter.
+  const statusCodes = [...new Set(records.map((r) => r.statusCode).filter((v) => v != null))].sort((a, b) => a - b);
+  const indexabilityValues = [...new Set(records.map((r) => r.indexability).filter(Boolean))].sort();
+  const contentTypes = [...new Set(records.map((r) => r.contentType).filter(Boolean))].sort();
   res.json({
-    ok: true, hasPublishedCrawl: true, crawlDate: crawl.crawl_date, columns: INVENTORY_COLUMNS,
+    ok: true, hasPublishedCrawl: true, crawlDate: crawl.crawl_date, mode, columns: INVENTORY_COLUMNS,
     totalCount: filtered.length, page, pageSize, results,
-    facets: { statusCodes, indexabilityValues }
+    facets: { statusCodes, indexabilityValues, contentTypes }
   });
 });
 
@@ -224,15 +233,17 @@ app.get('/api/airport-search/inventory/export', async (req, res) => {
   const found = await getPublishedCrawlUniverse();
   if (!found) return res.status(400).json({ error: 'no published crawl to export from' });
   const { crawl, universe } = found;
+  const { records } = applyViewMode(universe, req.query.mode);
   const filters = {
     q: (req.query.q || '').trim(),
     directory: req.query.directory || '',
     statusCode: req.query.statusCode || '',
     indexability: req.query.indexability || '',
+    contentType: req.query.contentType || '',
     sortBy: req.query.sortBy || 'url',
     sortDir: req.query.sortDir === 'desc' ? 'desc' : 'asc'
   };
-  const filtered = queryInventory(universe, crawl.crawl_date, filters);
+  const filtered = queryInventory(records, crawl.crawl_date, filters);
   const csvEscape = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const lines = [INVENTORY_COLUMNS.join(',')].concat(filtered.map((row) => INVENTORY_COLUMNS.map((c) => csvEscape(row[c])).join(',')));
   res.set('Content-Type', 'text/csv').set('Content-Disposition', 'attachment; filename="melbourne-airport-content-inventory.csv"');

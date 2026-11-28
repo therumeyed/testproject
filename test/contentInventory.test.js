@@ -55,6 +55,12 @@ describe('queryInventory', () => {
     assert.equal(rows.length, 2);
   });
 
+  test('contentType filter', () => {
+    const rows = queryInventory(records, '2026-11-27', { contentType: 'application/javascript' });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].url, 'https://example.com/script.js');
+  });
+
   test('sorting by wordCount puts nulls last regardless of direction', () => {
     const asc = queryInventory(records, '2026-11-27', { sortBy: 'wordCount', sortDir: 'asc' });
     assert.deepEqual(asc.map((r) => r.wordCount), [300, 500, null, null]);

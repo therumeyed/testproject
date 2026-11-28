@@ -220,15 +220,27 @@
   .wa-tree-row .wa-page-name{font-weight:400;color:var(--blue);cursor:pointer}
   .wa-tree-row .wa-counts{margin-left:auto;color:var(--muted);font-size:11.5px;white-space:nowrap;display:flex;gap:10px}
   .wa-tree-children{margin-left:19px;border-left:1px solid var(--line);padding-left:5px}
+  .wa-icon{display:inline-flex;flex-shrink:0;width:14px;height:14px}
+  .wa-icon svg{width:100%;height:100%}
+  .wa-icon-folder{color:#a9c9f8}
+  .wa-icon-page{color:var(--muted)}
+  .wa-tree-row.wa-pagesgroup .wa-name{font-weight:600;color:var(--muted)}
   .wa-dirsize-row{display:grid;grid-template-columns:minmax(120px,1fr) 60px 2fr auto;gap:10px;align-items:center;padding:7px 4px;font-size:12.5px}
   .wa-dirsize-bar{height:8px;border-radius:999px;background:#edf1f6;overflow:hidden}
   .wa-dirsize-bar i{display:block;height:100%;background:var(--blue);border-radius:inherit}
   .col-picker{position:relative}
   .col-picker-menu{position:absolute;right:0;top:42px;background:#fff;border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(18,39,75,.12);padding:10px;z-index:20;min-width:210px;max-height:300px;overflow:auto}
   .col-picker-menu label{display:flex;align-items:center;gap:8px;padding:5px 4px;font-size:12.5px;cursor:pointer}
-  .wi-filters{display:grid;grid-template-columns:1.4fr repeat(3,minmax(130px,.8fr)) auto;gap:10px;margin-bottom:14px}
+  .wi-filters{display:grid;grid-template-columns:1.4fr repeat(4,minmax(120px,.8fr)) auto;gap:10px;margin-bottom:14px}
+  .wi-viewmode{margin-bottom:16px;display:inline-flex}
   .wi-filters .control{width:100%;height:38px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:0 10px;color:var(--ink)}
   .unavailable{color:#a6adba;font-style:italic}
+  #ciTable th{padding:7px 14px}
+  #ciTable td{padding:6px 14px;font-size:12.5px}
+  #ciTable th[data-sortcol="url"],#ciTable td:first-child{width:38%}
+  .ci-page-cell{display:flex;flex-direction:column;gap:1px;max-width:460px}
+  .ci-page-cell .ci-title{font-weight:600;color:var(--ink);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .ci-page-cell .ci-url{font-size:11.5px;color:var(--blue);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
   @media(max-width:1100px){.shell{grid-template-columns:72px 1fr}.brand span,.client,.nav a span,.sync span{display:none}.nav a{text-align:center}.filters{grid-template-columns:repeat(3,1fr)}.kpis{grid-template-columns:repeat(3,1fr)}.grid{grid-template-columns:1fr}.wa-stats{grid-template-columns:repeat(2,1fr)}.wi-filters{grid-template-columns:1fr 1fr}}
   @media(max-width:720px){.producttabs .productbrand small{display:none}}
   @media(max-width:720px){
@@ -455,9 +467,14 @@
       </div>
       <div class="empty" id="waEmptyNoCrawl" hidden>No website crawl has been published yet.</div>
       <div id="waBody" hidden>
+        <div class="seg wi-viewmode" id="waViewMode" role="group" aria-label="View mode">
+          <button class="on" data-viewmode="indexable" type="button">Indexable Pages</button>
+          <button data-viewmode="allHtml" type="button">All HTML Pages</button>
+          <button data-viewmode="allResources" type="button">All Crawled Resources</button>
+        </div>
         <section class="wa-stats" aria-label="Architecture stats">
           <article class="card kpi"><div class="label">Total crawled URLs</div><div class="value" id="waTotalUrls">–</div></article>
-          <article class="card kpi"><div class="label">Unique canonical page groups</div><div class="value" id="waUniqueGroups">–</div></article>
+          <article class="card kpi"><div class="label" id="waUniqueGroupsLabel">Unique Website Pages</div><div class="value" id="waUniqueGroups">–</div></article>
           <article class="card kpi"><div class="label">Directories</div><div class="value" id="waDirCount">–</div></article>
           <article class="card kpi"><div class="label">Max folder depth</div><div class="value" id="waMaxDepth">–</div></article>
         </section>
@@ -511,6 +528,11 @@
       </div>
       <div class="empty" id="ciEmptyNoCrawl" hidden>No website crawl has been published yet.</div>
       <div id="ciBody" hidden>
+        <div class="seg wi-viewmode" id="ciViewMode" role="group" aria-label="View mode">
+          <button class="on" data-viewmode="indexable" type="button">Indexable Pages</button>
+          <button data-viewmode="allHtml" type="button">All HTML Pages</button>
+          <button data-viewmode="allResources" type="button">All Crawled Resources</button>
+        </div>
         <section class="wi-filters" aria-label="Content Inventory filters">
           <div class="field search"><label for="ciQuery">Search</label><input class="control" id="ciQuery" placeholder="URL, title, H1 or meta description" /></div>
           <div class="field"><label for="ciDirectory">Directory</label><input class="control" id="ciDirectory" placeholder="/parking-product" /></div>
@@ -519,6 +541,9 @@
           </div>
           <div class="field"><label for="ciIndexability">Indexability</label>
             <select class="control" id="ciIndexability"><option value="">All</option></select>
+          </div>
+          <div class="field"><label for="ciContentType">Content type</label>
+            <select class="control" id="ciContentType"><option value="">All</option></select>
           </div>
           <button class="clear" id="ciClearBtn" type="button">Clear</button>
         </section>
@@ -580,6 +605,17 @@
           <div class="vrow"><span class="vlabel">Unresolved associations</span><span class="vvalue" id="vUnresolved">–</span></div>
           <div class="vrow"><span class="vlabel">Crawl date</span><span class="vvalue" id="vCrawlDate">–</span></div>
           <div id="wiSkipReasons" class="skip-reasons" hidden></div>
+
+          <h3 style="margin:18px 0 10px;font-size:14px;">Technical metadata (Screaming Frog Internal All)</h3>
+          <div id="wiMetadataNone" class="vrow" hidden><span class="vlabel" style="color:var(--amber);">No internal_all.csv was included -- Website Architecture and Content Inventory will show content pages only, with no technical/indexability data.</span></div>
+          <div id="wiMetadataRows" hidden>
+            <div class="vrow"><span class="vlabel">Metadata rows ingested</span><span class="vvalue" id="vMetadataCount">–</span></div>
+            <div class="vrow"><span class="vlabel">Metadata rows unmatched to content</span><span class="vvalue" id="vMetadataUnmatched">–</span></div>
+            <div class="vrow"><span class="vlabel">Content pages missing metadata</span><span class="vvalue" id="vContentWithoutMetadata">–</span></div>
+            <div class="vrow"><span class="vlabel">Metadata crawl date</span><span class="vvalue" id="vMetadataCrawlDate">–</span></div>
+          </div>
+          <div id="wiMetadataWarnings" class="skip-reasons" hidden></div>
+
           <div style="margin-top:14px;display:flex;gap:10px;">
             <button class="btn primary" id="wiPublishBtn" type="button">Publish this crawl</button>
             <span style="color:var(--muted);font-size:12px;align-self:center;">The current published crawl stays live and searchable until you publish this one.</span>
@@ -588,7 +624,7 @@
 
         <h3 style="font-size:14px;margin:26px 0 4px;">Crawl history</h3>
         <table class="crawl-history">
-          <thead><tr><th>Crawl date</th><th>Status</th><th>Pages</th><th>Skipped</th><th>Unresolved</th><th>Uploaded</th></tr></thead>
+          <thead><tr><th>Crawl date</th><th>Status</th><th>Pages</th><th>Skipped</th><th>Unresolved</th><th>Metadata</th><th>Uploaded</th></tr></thead>
           <tbody id="wiCrawlHistory"></tbody>
         </table>
       </div>
