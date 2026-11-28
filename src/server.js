@@ -13,6 +13,8 @@ const { renderUrgentAlert, renderDailyDigest } = require('./emailTemplates');
 const { computeWordFrequencies } = require('./wordFrequency');
 const { KEYWORD_GROUP, RELATED_QUERY_SEEDS, SERIES, fetchDailyData, fetchWeeklyData } = require('./trends');
 const { computeSeriesStats, computeYoY } = require('./trendsCalculations');
+const airportSearchDb = require('./airportSearch/db');
+const { applyUpload } = require('./airportSearch/ingest');
 
 const app = express();
 app.use(express.static(path.join(__dirname, '..', 'public')));
@@ -49,6 +51,21 @@ function buildDayRange(from, to) {
 }
 
 app.get('/health', (req, res) => res.json({ ok: true }));
+
+// Public search over the airport_search index -- same pipeline for the
+// initial bulk load and every monthly upload, so what's returned here is
+// always exactly what's in a verified, uploaded pages.csv row.
+app.get('/api/airport-search/search', async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const q = (req.query.q || '').trim();
+  if (!q) return res.status(400).json({ error: 'q is required' });
+  try {
+    const results = await airportSearchDb.search(q);
+    res.json({ ok: true, q, results });
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err.message });
+  }
+});
 
 app.get('/api/mentions', async (req, res) => {
   const filters = parseFilters(req.query);
@@ -430,9 +447,37 @@ app.post('/admin/backfill-categories', express.json(), requireAdmin, async (req,
   res.json({ ok: true, attempted: rows.length, backfilled: classifications.length, lastId: rows[rows.length - 1].id, done: rows.length < 100 });
 });
 
+// Admin upload for both the initial bulk load and every monthly content
+// refresh of the airport_search index -- a versioned ZIP (manifest.json +
+// pages.csv, optionally unresolved.csv). Accepted whole or rejected whole;
+// see src/airportSearch/ingest.js for the validation rules.
+app.post('/admin/airport-search/upload', requireAdmin, express.raw({ type: 'application/zip', limit: '200mb' }), async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+    return res.status(400).json({ error: 'request body must be a ZIP file with Content-Type: application/zip' });
+  }
+  try {
+    const result = await applyUpload(req.body, req.get('X-Filename') || null);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
 const port = process.env.PORT || 3000;
 
-initSchemaWithRetry()
+// The airport-search schema lives in its own optional database
+// (AIRPORT_INTEL_DATABASE_URL) -- unset in any environment that doesn't use
+// this feature, so its init is soft-failing and must never block the main
+// dashboard (DATABASE_URL-backed) from starting.
+function initAirportSearchSchema() {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return Promise.resolve();
+  return airportSearchDb.initSchemaWithRetry().catch((err) => {
+    console.error('Failed to init airport_search schema (feature will be unavailable):', err);
+  });
+}
+
+Promise.all([initSchemaWithRetry(), initAirportSearchSchema()])
   .then(() => {
     app.listen(port, () => console.log(`Dashboard listening on port ${port}`));
   })

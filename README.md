@@ -127,6 +127,67 @@ This exists as an HTTP endpoint rather than "just run a SQL command" because Ren
 curl -X POST -H "Authorization: Bearer <ADMIN_TOKEN>" https://<your-web-service>.onrender.com/admin/reset-mentions
 ```
 
-## 6. Extending later
+## 7. Melbourne Airport website-content search
+
+A separate feature in this same app: full-text search over the airport's own website content (melbourneairport.com.au), built from a Screaming Frog-style crawl. This is unrelated to the mentions-tracking above — it indexes the airport's own pages, not public mentions of it — but lives in the same deployed service and reuses its admin-token auth.
+
+It uses its **own** Postgres database (`AIRPORT_INTEL_DATABASE_URL`, a separate connection string from the mentions dashboard's `DATABASE_URL`), in its own `airport_search` schema. Both the main dashboard and this feature run in the one web service; if `AIRPORT_INTEL_DATABASE_URL` is unset, this feature's routes return `400` and the rest of the dashboard is unaffected.
+
+### Uploading content: the versioned ZIP format
+
+Both the initial crawl load and every monthly content refresh go through the **same** upload pipeline and the **same** ZIP format — one set of rules to follow, not two. A ZIP is accepted whole or rejected whole: if anything in it fails validation, nothing is imported.
+
+A valid ZIP contains, at its top level:
+
+- **`manifest.json`** (required) — a JSON object with:
+  - `site` — a non-empty string identifying the site (e.g. `"melbourneairport.com.au"`)
+  - `crawl_date` — the date the crawl was taken, as `"YYYY-MM-DD"`
+- **`pages.csv`** (required) — UTF-8, comma-separated, one row per crawled URL, with a header row containing at least these columns:
+  - `url` — the crawled page's URL (required, non-empty, must be unique across all rows in the file)
+  - `canonical_url` — the page's canonical URL, if different from `url` (may be blank)
+  - `title` — the page's `<title>` text (may be blank)
+  - `headings` — the page's heading text (e.g. H1/H2s), however you choose to join them (may be blank)
+  - `body_text` — the page's visible text content to search (required, non-empty)
+- **`unresolved.csv`** (optional) — for content you have but can't yet link to a confirmed URL. Columns:
+  - `candidate_path` (required) — whatever identifies this content (e.g. the original crawl filename)
+  - `reason` (required) — why it isn't a verified `pages.csv` row (e.g. "filename hash suffix could not be reconstructed")
+  - `body_text` (optional) — the content itself, kept for manual review
+
+Rows in `unresolved.csv` are stored but **never appear in search results** — they're excluded until someone confirms the URL and moves them into a future `pages.csv`.
+
+A small worked example, `airport-search-example.zip`, contains a valid `manifest.json`, a 3-row `pages.csv`, and a 1-row `unresolved.csv`. Use it as a template for the exact format (correct CSV quoting for fields containing commas, headers spelled exactly as above, etc.).
+
+### Uploading
+
+```bash
+curl -X POST \
+  -H "Authorization: Bearer <ADMIN_TOKEN>" \
+  -H "Content-Type: application/zip" \
+  --data-binary @your-upload.zip \
+  https://<your-web-service>.onrender.com/admin/airport-search/upload
+```
+
+Re-uploading a `url` that's already indexed updates that row in place (title, body text, etc.) rather than duplicating it — so a monthly re-crawl of the same site naturally refreshes existing pages as well as adding new ones.
+
+### Searching
+
+```
+GET /api/airport-search/search?q=<query>
+```
+
+No auth required (same as the dashboard's other public read endpoints). `q` is parsed as a natural search-box query — plain words, or an exact phrase in double quotes (e.g. `q="15 minutes free"`). Each result includes the page's `url`, `canonicalUrl`, `title`, `site`, `crawlDate`, and a `snippet` with `<mark>` around the matched text.
+
+### Instructions for whoever prepares each month's file
+
+1. Run the site crawl (e.g. Screaming Frog) for melbourneairport.com.au and export its data, however you normally do that.
+2. For every crawled HTML page whose URL you're confident about, add one row to `pages.csv` with its `url`, `canonical_url` (from the page's `<link rel="canonical">`, if present), `title`, `headings`, and `body_text` (the page's visible text).
+3. For any page file whose URL you *can't* confidently confirm (e.g. a filename that's been truncated or hashed and no longer clearly maps to one page), do **not** guess — put it in `unresolved.csv` instead with a short `reason`, and leave it out of `pages.csv`.
+4. Write `manifest.json` with `site` (same value each month: `"melbourneairport.com.au"`) and `crawl_date` set to the date of this crawl.
+5. Zip `manifest.json`, `pages.csv`, and `unresolved.csv` (if used) together at the top level of the ZIP — no enclosing folder.
+6. Hand the finished ZIP to whoever has the `ADMIN_TOKEN`, to upload per the `curl` command above (or ask them to do it).
+
+If the upload is rejected, the error message says exactly what's wrong (missing column, duplicate URL, bad date format, etc.) and nothing was imported — fix that one thing and re-upload the whole ZIP.
+
+## 8. Extending later
 - Issue-category tagging (signage, pricing, shuttle, staff, accessibility) could be added to the same classification pass with one more field in the prompt — `raw_data` JSONB is kept on every row either way, so nothing needs re-pulling to add this.
 - Slack alerting is a small addition alongside the Resend call in `ingest.js` if email turns out to be too slow for urgent alerts.

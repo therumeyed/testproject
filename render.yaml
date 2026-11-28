@@ -33,6 +33,8 @@ envVarGroups:
         value: nitin@alleygroup.com.au
       - key: ADMIN_TOKEN
         generateValue: true
+      - key: AIRPORT_INTEL_DATABASE_URL
+        sync: false
 
 services:
   - type: web
