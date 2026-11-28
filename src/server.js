@@ -464,6 +464,21 @@ app.post('/admin/airport-search/upload', requireAdmin, express.raw({ type: 'appl
   }
 });
 
+// Full, admin-gated, read-only export of every table in the airport_search
+// schema -- a generic backup mechanism (introspects table names, doesn't
+// hardcode a shape), since this database has no snapshot/dump capability
+// reachable from outside Render's own network. Run before any schema
+// change to this feature as a verifiable pre-migration backup.
+app.get('/admin/airport-search/export', requireAdmin, async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  try {
+    const dump = await airportSearchDb.exportAllTables();
+    res.json({ ok: true, exportedAt: new Date().toISOString(), tables: dump });
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err.message });
+  }
+});
+
 const port = process.env.PORT || 3000;
 
 // The airport-search schema lives in its own optional database

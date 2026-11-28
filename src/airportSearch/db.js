@@ -142,6 +142,24 @@ async function search(q, { limit = 20 } = {}) {
   return res.rows;
 }
 
+// Introspection-based (not hardcoded to a specific table shape), so this
+// keeps working as a generic full-data backup across future schema changes
+// in this file -- every table in the airport_search schema, every row,
+// every column, as plain JSON. Table names come from information_schema,
+// never from request input, so interpolating them below isn't an
+// injection risk.
+async function exportAllTables() {
+  const { rows: tables } = await pool.query(
+    `SELECT table_name FROM information_schema.tables WHERE table_schema = 'airport_search' ORDER BY table_name`
+  );
+  const dump = {};
+  for (const { table_name } of tables) {
+    const { rows } = await pool.query(`SELECT * FROM airport_search."${table_name}" ORDER BY 1`);
+    dump[table_name] = rows;
+  }
+  return dump;
+}
+
 module.exports = {
   pool,
   initSchema,
@@ -149,5 +167,6 @@ module.exports = {
   recordUpload,
   upsertPage,
   insertUnresolved,
-  search
+  search,
+  exportAllTables
 };
