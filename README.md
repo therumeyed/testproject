@@ -1,4 +1,6 @@
-# Melbourne Airport Mentions Dashboard
+# Melair Assistant (Melbourne Airport Intelligence Tool)
+
+Two top-level tabs in one deployed app: **Mentions & Sentiment** (tracks public mentions of Melbourne Airport — this is the original dashboard, unchanged below) and **Website Intelligence** (full-text search over the airport's own website content — see §6).
 
 Tracks mentions of "Melbourne Airport" and stores them in Postgres, refreshed once a day. Sources:
 
@@ -127,27 +129,65 @@ This exists as an HTTP endpoint rather than "just run a SQL command" because Ren
 curl -X POST -H "Authorization: Bearer <ADMIN_TOKEN>" https://<your-web-service>.onrender.com/admin/reset-mentions
 ```
 
-## 7. Melbourne Airport website-content search
+## 6. Website Intelligence (melbourneairport.com.au search)
 
-A separate feature in this same app: full-text search over the airport's own website content (melbourneairport.com.au), built from a Screaming Frog-style crawl. This is unrelated to the mentions-tracking above — it indexes the airport's own pages, not public mentions of it — but lives in the same deployed service and reuses its admin-token auth.
+A separate feature in this same app, under its own top-level tab: full-text search over the airport's own website content, built from a Screaming Frog-style crawl. This is unrelated to the mentions-tracking above — it indexes the airport's own pages, not public mentions of it — but lives in the same deployed service and reuses its admin-token auth (the same `ADMIN_TOKEN` and `sessionStorage` sign-in pattern as Settings elsewhere in the dashboard).
 
-It uses its **own** Postgres database (`AIRPORT_INTEL_DATABASE_URL`, a separate connection string from the mentions dashboard's `DATABASE_URL`), in its own `airport_search` schema. Both the main dashboard and this feature run in the one web service; if `AIRPORT_INTEL_DATABASE_URL` is unset, this feature's routes return `400` and the rest of the dashboard is unaffected.
+It uses its **own** Postgres database (`AIRPORT_INTEL_DATABASE_URL`, a separate connection string from the mentions dashboard's `DATABASE_URL`), in its own `airport_search` schema. If `AIRPORT_INTEL_DATABASE_URL` is unset, this feature's routes return `400` and the rest of the dashboard is unaffected.
+
+### Crawl generations: staged, published, superseded
+
+Every upload becomes a **crawl generation**, tracked in `airport_search.crawls`:
+
+- **staged** — uploaded and validated, not yet live. At most one at a time; uploading again before publishing replaces it (a retry, not a second pending crawl).
+- **published** — what search actually reads. At most one at a time.
+- **superseded** — a previously published crawl, demoted when a newer one is published. Its pages stay in the database (crawl history is retained, per-row), just no longer searched.
+- **failed** — staging hit an error partway through.
+
+The currently published crawl stays fully searchable for the entire time a new one is being uploaded, reviewed, and decided on — publishing is a separate, explicit step from uploading.
+
+### The admin Upload Crawl page
+
+In the **Website Intelligence** tab, the **Admin: Upload Crawl** link (top-right) asks for the `ADMIN_TOKEN` (found under the web service's Environment tab in Render), then:
+
+1. **Upload** — click or drag a prepared `.zip` onto the dropzone. It's parsed and validated immediately.
+2. **Review** — a validation summary shows pages accepted, rows skipped (with reasons), and unresolved associations, plus the crawl date.
+3. **Publish** — click "Publish this crawl" to make it the live, searched crawl. Until you do, the previous crawl keeps serving search.
+
+The crawl history table below shows every past crawl generation (status, page/skip/unresolved counts, upload time) — nothing is deleted when a newer crawl is published.
+
+For scripting instead of the browser:
+```bash
+# stage (validate + review, does not go live)
+curl -X POST -H "Authorization: Bearer <ADMIN_TOKEN>" -H "Content-Type: application/zip" \
+  --data-binary @your-upload.zip https://<your-web-service>.onrender.com/admin/airport-search/crawls
+# -> {"ok":true,"crawlId":7,"pagesAccepted":1918,"rowsSkipped":3,"unresolvedRecorded":327,...}
+
+# publish once you're happy with the summary
+curl -X POST -H "Authorization: Bearer <ADMIN_TOKEN>" \
+  https://<your-web-service>.onrender.com/admin/airport-search/crawls/7/publish
+```
 
 ### Uploading content: the versioned ZIP format
 
-Both the initial crawl load and every monthly content refresh go through the **same** upload pipeline and the **same** ZIP format — one set of rules to follow, not two. A ZIP is accepted whole or rejected whole: if anything in it fails validation, nothing is imported.
+Both the initial crawl load and every monthly content refresh go through the **same** staging pipeline and the **same** ZIP format — one set of rules to document and trust. **File-level** problems (bad JSON, missing columns, wrong site, a declared file-inventory count that doesn't match) reject the **whole ZIP**, nothing is staged. **Row-level** problems (a blank `url`, a blank `body_text`, a `url` repeated later in the file) **skip just that row** — the rest of the file still stages, and the skip is counted and explained in the validation summary.
 
 A valid ZIP contains, at its top level:
 
 - **`manifest.json`** (required) — a JSON object with:
-  - `site` — a non-empty string identifying the site (e.g. `"melbourneairport.com.au"`)
+  - `site` — must be exactly `"melbourneairport.com.au"` (case-insensitive) — anything else is rejected outright, so a wrong-client file can't get indexed here by mistake
   - `crawl_date` — the date the crawl was taken, as `"YYYY-MM-DD"`
+  - `files` — the file inventory, an object with:
+    - `pages_csv` — must be exactly `"pages.csv"`
+    - `pages_count` (optional) — the number of data rows your `pages.csv` has; if present, it's cross-checked against the actual row count and the upload is rejected on a mismatch (catches a truncated or wrong-version file before it's staged)
+    - `unresolved_csv` (optional) — must be exactly `"unresolved.csv"` if your ZIP includes one
+    - `unresolved_count` (optional) — same cross-check, for `unresolved.csv`
 - **`pages.csv`** (required) — UTF-8, comma-separated, one row per crawled URL, with a header row containing at least these columns:
-  - `url` — the crawled page's URL (required, non-empty, must be unique across all rows in the file)
-  - `canonical_url` — the page's canonical URL, if different from `url` (may be blank)
+  - `url` — the crawled page's URL, exactly as crawled, i.e. the page identifier *within this crawl* (required, non-empty, must be unique — a repeat is skipped, not rejected)
+  - `canonical_url` — the page's own canonical URL, kept as a **separate** field from `url` (may be blank)
   - `title` — the page's `<title>` text (may be blank)
   - `headings` — the page's heading text (e.g. H1/H2s), however you choose to join them (may be blank)
-  - `body_text` — the page's visible text content to search (required, non-empty)
+  - `body_text` — the page's visible text content to search — **use rendered page text where available** (post-JavaScript), since that's what a visitor actually sees (required, non-empty)
 - **`unresolved.csv`** (optional) — for content you have but can't yet link to a confirmed URL. Columns:
   - `candidate_path` (required) — whatever identifies this content (e.g. the original crawl filename)
   - `reason` (required) — why it isn't a verified `pages.csv` row (e.g. "filename hash suffix could not be reconstructed")
@@ -155,19 +195,9 @@ A valid ZIP contains, at its top level:
 
 Rows in `unresolved.csv` are stored but **never appear in search results** — they're excluded until someone confirms the URL and moves them into a future `pages.csv`.
 
-A small worked example, `airport-search-example.zip`, contains a valid `manifest.json`, a 3-row `pages.csv`, and a 1-row `unresolved.csv`. Use it as a template for the exact format (correct CSV quoting for fields containing commas, headers spelled exactly as above, etc.).
+A small worked example, `airport-search-example.zip`, contains a valid `manifest.json` (with `files`), a 3-row `pages.csv`, and a 1-row `unresolved.csv`. Use it as a template for the exact format (correct CSV quoting for fields containing commas, headers spelled exactly as above, etc.).
 
-### Uploading
-
-```bash
-curl -X POST \
-  -H "Authorization: Bearer <ADMIN_TOKEN>" \
-  -H "Content-Type: application/zip" \
-  --data-binary @your-upload.zip \
-  https://<your-web-service>.onrender.com/admin/airport-search/upload
-```
-
-Re-uploading a `url` that's already indexed updates that row in place (title, body text, etc.) rather than duplicating it — so a monthly re-crawl of the same site naturally refreshes existing pages as well as adding new ones.
+**On ranking and duplicates, so whoever prepares the file knows what the server already handles:** results rank title/heading matches strictly ahead of body-only matches, and group pages that share a `canonical_url` into one result (retaining every source URL underneath) — you don't need to de-duplicate bare-domain/`www.` copies yourself. You **should**, however, try to put real page content ahead of repeated site navigation/footer boilerplate within `body_text` if your extraction captures both — the search ranking can't tell the difference between "this page says 'parking' once in real content" and "this page says 'parking' eleven times in a repeated nav menu."
 
 ### Searching
 
@@ -175,18 +205,40 @@ Re-uploading a `url` that's already indexed updates that row in place (title, bo
 GET /api/airport-search/search?q=<query>
 ```
 
-No auth required (same as the dashboard's other public read endpoints). `q` is parsed as a natural search-box query — plain words, or an exact phrase in double quotes (e.g. `q="15 minutes free"`). Each result includes the page's `url`, `canonicalUrl`, `title`, `site`, `crawlDate`, and a `snippet` with `<mark>` around the matched text.
+No auth required. `q` is parsed as a natural search-box query — plain words (case-insensitive), or an exact phrase in double quotes (e.g. `q="15 minutes free"`), numbers included either way. An empty `q` is also valid — it's how the page asks "is anything published yet?" without erroring. Each result includes `url`, `canonicalUrl`, `title`, `site`, `crawlDate`, `matchedInTitle`, `snippet` (with `<mark>` around matched text), and `groupUrls` (every source URL sharing this result's canonical URL).
 
 ### Instructions for whoever prepares each month's file
 
-1. Run the site crawl (e.g. Screaming Frog) for melbourneairport.com.au and export its data, however you normally do that.
-2. For every crawled HTML page whose URL you're confident about, add one row to `pages.csv` with its `url`, `canonical_url` (from the page's `<link rel="canonical">`, if present), `title`, `headings`, and `body_text` (the page's visible text).
+1. Run the site crawl (e.g. Screaming Frog) for melbourneairport.com.au and export its data, however you normally do that. Use the rendered (post-JavaScript) export for `body_text` where your tool produces both an original and a rendered version.
+2. For every crawled HTML page whose URL you're confident about, add one row to `pages.csv` with its `url`, `canonical_url` (from the page's `<link rel="canonical">`, if present), `title`, `headings`, and `body_text`.
 3. For any page file whose URL you *can't* confidently confirm (e.g. a filename that's been truncated or hashed and no longer clearly maps to one page), do **not** guess — put it in `unresolved.csv` instead with a short `reason`, and leave it out of `pages.csv`.
-4. Write `manifest.json` with `site` (same value each month: `"melbourneairport.com.au"`) and `crawl_date` set to the date of this crawl.
+4. Write `manifest.json` with `site: "melbourneairport.com.au"`, `crawl_date` set to the date of this crawl, and a `files` object naming `pages.csv` (and `unresolved.csv` if used) — include `pages_count`/`unresolved_count` if convenient, as a free integrity check.
 5. Zip `manifest.json`, `pages.csv`, and `unresolved.csv` (if used) together at the top level of the ZIP — no enclosing folder.
-6. Hand the finished ZIP to whoever has the `ADMIN_TOKEN`, to upload per the `curl` command above (or ask them to do it).
+6. Hand the finished ZIP to whoever has the `ADMIN_TOKEN` to upload via the **Website Intelligence → Admin: Upload Crawl** page: upload, read the validation summary, publish.
 
-If the upload is rejected, the error message says exactly what's wrong (missing column, duplicate URL, bad date format, etc.) and nothing was imported — fix that one thing and re-upload the whole ZIP.
+If the upload is rejected outright, the error message says exactly what file-level thing is wrong (missing column, bad site, bad date format, a count mismatch) and nothing was staged — fix that one thing and re-upload the whole ZIP. If it's staged successfully, the summary's skipped-row count/reasons are worth a look before publishing, but don't block it.
+
+### Turning a raw Screaming Frog staging import into this searchable format
+
+Separately from the above, the **initial** crawl for this project arrived as a raw Screaming Frog export (`internal_all.csv`, `all_inlinks.csv`, per-page original/rendered `.html`/`.md`/`.txt` files, a `README.txt`, and `import_airport.py`) loaded by that script into its own dated staging schema (`melbourne_airport_YYYYMMDD`, tables `source_files` and `csv_records`) — a different, standalone Postgres database/schema from `airport_search` above, and `import_airport.py` deliberately refuses to run if its dated schema already exists, so this app's code never creates or touches it.
+
+Converting that kind of raw staging dump into a `pages.csv`/`manifest.json` ZIP this admin page can ingest is a one-time, per-dump job, not a built-in feature (a monthly file should arrive already in the versioned-ZIP format above). The method used for the 27 Nov 2026 crawl, reusable for any future raw Screaming Frog dump handed over the same way:
+
+1. Reconcile each crawled URL (`internal_all.csv`'s `Address` column) against the exported `rendered_*.html` filenames, using the crawler's own filename-encoding scheme (scheme + host + path, URL-quoted) to compute the expected filename per URL and match it back. Anything that doesn't match — usually filenames truncated/hash-suffixed past Windows' path-length limit — goes to `unresolved.csv` with a reason, never guessed into `pages.csv`.
+2. For each resolved URL, pull `Title 1`, `H1-1`/`H2-1`/`H2-2`, and `Canonical Link Element 1` directly from `internal_all.csv` for `title`/`headings`/`canonical_url`, and extract `body_text` from the matching rendered `.txt` export, trimmed to start at the page's own `H1-1` text (so the output doesn't carry the site's repeated navigation menu ahead of the real content — see the ranking note above).
+3. Write `manifest.json` (`site`, `crawl_date` from the crawl, `files` inventory) + `pages.csv` + `unresolved.csv`, zip them, and upload/publish exactly like any monthly file.
+
+That conversion has already been done for the 27 Nov 2026 crawl (1,918 pages, 327 unresolved) — its output is the ZIP referenced above and is what's live in `airport_search` today; see §7 for the migration note on how existing data carries forward. This section exists so the same approach can be repeated if another raw Screaming Frog dump needs converting later, without re-deriving the method from scratch.
+
+## 7. Deploying Website Intelligence: environment variables and migration
+
+**Environment variable:** `AIRPORT_INTEL_DATABASE_URL`, in the `melair-mentions-secrets` group in `render.yaml` (`sync: false` — set once in Render's dashboard, not in this repo). Get it from the `melbourne-airport-intel-db` Postgres instance's **Connect → Internal Database URL** (not External — this service and that database are in the same Render account/region, so the internal URL works with no IP allowlisting, unlike the external one). If this was already set up in an earlier session, no further action is needed here.
+
+**Migration:** there is no separate migration tool in this project (schema is created and evolved with idempotent `CREATE TABLE IF NOT EXISTS` / `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` at boot, same as the main dashboard's own `src/db.js`) — so the schema change for crawl generations (a new `airport_search.crawls` table, `pages`/`unresolved_pages` gaining a `crawl_id` column) runs automatically the moment this code is deployed and `src/airportSearch/db.js`'s `initSchema()` executes.
+
+If `airport_search.pages` already has data from before crawl generations existed (a flat table, upserted by URL, no `crawl_id`), `initSchema()` detects that old shape and migrates it in one transaction: it creates a single `published` crawl row (dated from the most recent prior upload) and attributes every existing page/unresolved row to it, then drops the now-redundant old columns. Nothing is deleted — every row that was searchable before stays searchable, just reorganized under a crawl generation. This was tested against a local Postgres instance seeded with the old flat shape before being written; see `test/airportSearchDb.test.js`'s `migrateLegacyFlatSchema` test.
+
+This migration runs automatically on deploy — it is **not** a separate step to approve beyond approving the deploy itself.
 
 ## 8. Extending later
 - Issue-category tagging (signage, pricing, shuttle, staff, accessibility) could be added to the same classification pass with one more field in the prompt — `raw_data` JSONB is kept on every row either way, so nothing needs re-pulling to add this.

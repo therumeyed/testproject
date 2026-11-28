@@ -34,6 +34,8 @@ function escapeHtml(str) {
 }
 
 const state = {
+  tab: 'mentions',
+  wiAdminMode: false,
   view: 'overview',
   filters: { q: '', category: 'all', sentiment: 'all', source: 'all', days: 14 },
   page: 1,
@@ -48,6 +50,7 @@ const state = {
 
 function readStateFromUrl() {
   const p = new URLSearchParams(location.search);
+  state.tab = p.get('tab') === 'website-intelligence' ? 'website-intelligence' : 'mentions';
   state.view = p.get('view') || 'overview';
   state.filters.q = p.get('q') || '';
   state.filters.category = p.get('category') || 'all';
@@ -60,6 +63,7 @@ function readStateFromUrl() {
 
 function writeStateToUrl() {
   const p = new URLSearchParams();
+  if (state.tab !== 'mentions') p.set('tab', state.tab);
   if (state.view !== 'overview') p.set('view', state.view);
   if (state.filters.q) p.set('q', state.filters.q);
   if (state.filters.category !== 'all') p.set('category', state.filters.category);
@@ -123,6 +127,7 @@ function setLoading(isLoading) {
 function render() {
   const steps = [
     writeStateToUrl,
+    applyProductTabVisibility,
     syncControlsFromState,
     renderActiveFilterChips,
     applyViewVisibility,
@@ -146,6 +151,14 @@ function render() {
       console.error(`render step "${step.name}" failed:`, err);
     }
   }
+}
+
+function applyProductTabVisibility() {
+  document.getElementById('mentionsTab').hidden = state.tab !== 'mentions';
+  document.getElementById('wiTab').hidden = state.tab !== 'website-intelligence';
+  document.querySelectorAll('.ptab').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
+  document.getElementById('wiSearchView').hidden = state.tab === 'website-intelligence' && state.wiAdminMode;
+  document.getElementById('wiAdminView').hidden = !(state.tab === 'website-intelligence' && state.wiAdminMode);
 }
 
 function applyViewVisibility() {
@@ -832,7 +845,268 @@ async function loadTrends() {
   render();
 }
 
+// ---------------------------------------------------------------------
+// Website Intelligence -- search over the crawled Melbourne Airport site,
+// and the admin Upload Crawl page. Independent of everything above (own
+// data, own API, own admin token check), sharing only the sessionStorage
+// 'adminToken' key so a person already signed in via Settings elsewhere in
+// the app doesn't have to sign in again here.
+// ---------------------------------------------------------------------
+
+function renderSnippetHtml(snippet) {
+  // ts_headline wraps matches in literal <mark>/</mark>; escape everything
+  // first (so any other HTML-like text in a crawled page can't inject
+  // markup), then restore just those two known-safe tags.
+  return escapeHtml(snippet).replace(/&lt;mark&gt;/g, '<mark>').replace(/&lt;\/mark&gt;/g, '</mark>');
+}
+
+function formatCrawlDate(iso) {
+  if (!iso) return '–';
+  return new Date(iso).toLocaleDateString('en-AU', { timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+let wiSearchDebounce = null;
+let wiSearchSeq = 0;
+
+function wiQueueSearch() {
+  clearTimeout(wiSearchDebounce);
+  wiSearchDebounce = setTimeout(wiRunSearch, 300);
+}
+
+async function wiRunSearch() {
+  const q = document.getElementById('wiQuery').value.trim();
+  const seq = ++wiSearchSeq;
+  const statusEl = document.getElementById('wiStatus');
+  if (q) statusEl.textContent = 'Searching…';
+  let data;
+  try {
+    data = await fetch(`/api/airport-search/search?q=${encodeURIComponent(q)}`).then((r) => r.json());
+  } catch (err) {
+    if (seq === wiSearchSeq) statusEl.textContent = 'Search failed -- please try again.';
+    return;
+  }
+  if (seq !== wiSearchSeq) return; // a newer keystroke's search already landed
+  statusEl.textContent = '';
+  wiRenderResults(q, data);
+}
+
+function wiRenderResults(q, data) {
+  const resultsEl = document.getElementById('wiResults');
+  const countEl = document.getElementById('wiCount');
+  const noMatches = document.getElementById('wiEmptyNoMatches');
+  const noCrawl = document.getElementById('wiEmptyNoCrawl');
+  resultsEl.innerHTML = '';
+  countEl.hidden = true;
+  noMatches.hidden = true;
+  noCrawl.hidden = true;
+
+  if (!data || !data.hasPublishedCrawl) {
+    noCrawl.hidden = false;
+    return;
+  }
+  if (!q) return; // nothing typed yet -- neutral state, no results/empties
+  if (!data.results || data.results.length === 0) {
+    document.getElementById('wiEmptyQuery').textContent = q;
+    noMatches.hidden = false;
+    return;
+  }
+
+  countEl.hidden = false;
+  countEl.textContent = `${data.results.length} page${data.results.length === 1 ? '' : 's'} found`;
+  resultsEl.innerHTML = data.results.map((r) => {
+    const extraUrls = (r.groupUrls || []).filter((u) => u !== r.url);
+    const dupes = extraUrls.length
+      ? `<div class="wi-dupes">Also at: ${extraUrls.map((u) => `<a href="${escapeHtml(u)}" target="_blank" rel="noopener">${escapeHtml(u)}</a>`).join(', ')}</div>`
+      : '';
+    return `<article class="wi-result">
+      <h3><a href="${escapeHtml(r.url)}" target="_blank" rel="noopener">${escapeHtml(r.title || r.url)}</a></h3>
+      <a class="wi-url" href="${escapeHtml(r.url)}" target="_blank" rel="noopener">${escapeHtml(r.url)}</a>
+      <div class="wi-snippet">${renderSnippetHtml(r.snippet || '')}</div>
+      <div class="wi-meta"><span>Crawled ${formatCrawlDate(r.crawlDate)}</span>${r.matchedInTitle ? '<span>Matched in title/heading</span>' : ''}</div>
+      ${dupes}
+    </article>`;
+  }).join('');
+}
+
+function wiAdminToken() {
+  return sessionStorage.getItem('adminToken') || '';
+}
+
+async function wiCheckSignedIn() {
+  const token = wiAdminToken();
+  const signedOut = document.getElementById('wiSignedOut');
+  const signedIn = document.getElementById('wiSignedIn');
+  if (!token) {
+    signedOut.hidden = false;
+    signedIn.hidden = true;
+    return;
+  }
+  const res = await fetch('/admin/airport-search/login', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 403) {
+    sessionStorage.removeItem('adminToken');
+    signedOut.hidden = false;
+    signedIn.hidden = true;
+    return;
+  }
+  signedOut.hidden = true;
+  signedIn.hidden = false;
+  wiLoadCrawlHistory();
+}
+
+async function wiSignIn() {
+  const input = document.getElementById('wiTokenInput');
+  const errorEl = document.getElementById('wiSignInError');
+  errorEl.hidden = true;
+  const token = input.value.trim();
+  if (!token) return;
+  const res = await fetch('/admin/airport-search/login', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 403) {
+    errorEl.textContent = 'That token was rejected. Please check it and try again.';
+    errorEl.hidden = false;
+    return;
+  }
+  sessionStorage.setItem('adminToken', token);
+  input.value = '';
+  wiCheckSignedIn();
+}
+
+function wiSignOut() {
+  sessionStorage.removeItem('adminToken');
+  wiCheckSignedIn();
+}
+
+function crawlStatusLabel(status) {
+  return { staged: 'Awaiting publish', published: 'Published (live)', superseded: 'Superseded', failed: 'Failed' }[status] || status;
+}
+
+async function wiLoadCrawlHistory() {
+  const token = wiAdminToken();
+  if (!token) return;
+  const res = await fetch('/admin/airport-search/crawls', { headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 403) { sessionStorage.removeItem('adminToken'); wiCheckSignedIn(); return; }
+  const data = await res.json();
+  const tbody = document.getElementById('wiCrawlHistory');
+  tbody.innerHTML = (data.crawls || []).map((c) => `<tr>
+    <td>${formatCrawlDate(c.crawl_date)}</td>
+    <td><span class="status-pill ${c.status}">${crawlStatusLabel(c.status)}</span></td>
+    <td>${c.pages_count}</td>
+    <td>${c.skipped_count}</td>
+    <td>${c.unresolved_count}</td>
+    <td>${new Date(c.created_at).toLocaleString('en-AU', { timeZone: 'Australia/Melbourne', dateStyle: 'medium', timeStyle: 'short' })}</td>
+  </tr>`).join('') || '<tr><td colspan="6" style="color:var(--muted);text-align:center;padding:16px;">No crawls uploaded yet.</td></tr>';
+
+  const staged = (data.crawls || []).find((c) => c.status === 'staged');
+  if (staged) wiShowValidationSummary(staged); else document.getElementById('wiValidationSummary').hidden = true;
+}
+
+function wiShowValidationSummary(crawl) {
+  const summary = document.getElementById('wiValidationSummary');
+  summary.hidden = false;
+  summary.dataset.crawlId = crawl.id;
+  document.getElementById('vPagesAccepted').textContent = crawl.pages_count;
+  document.getElementById('vRowsSkipped').textContent = crawl.skipped_count;
+  document.getElementById('vUnresolved').textContent = crawl.unresolved_count;
+  document.getElementById('vCrawlDate').textContent = formatCrawlDate(crawl.crawl_date);
+  const reasonsEl = document.getElementById('wiSkipReasons');
+  const reasons = crawl.skip_reasons;
+  if (Array.isArray(reasons) && reasons.length > 0) {
+    reasonsEl.hidden = false;
+    reasonsEl.innerHTML = reasons.map((r) => `<div>Row ${r.row}${r.url ? ` (${escapeHtml(r.url)})` : ''}: ${escapeHtml(r.reason)}</div>`).join('');
+  } else {
+    reasonsEl.hidden = true;
+  }
+}
+
+async function wiUploadFile(file) {
+  const token = wiAdminToken();
+  const statusEl = document.getElementById('wiUploadStatus');
+  if (!file.name.toLowerCase().endsWith('.zip')) {
+    statusEl.textContent = 'Please choose a .zip file.';
+    return;
+  }
+  statusEl.textContent = `Uploading and validating ${file.name}…`;
+  document.getElementById('wiValidationSummary').hidden = true;
+  const buf = await file.arrayBuffer();
+  const res = await fetch('/admin/airport-search/crawls', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/zip', 'X-Filename': file.name },
+    body: buf
+  });
+  if (res.status === 403) { sessionStorage.removeItem('adminToken'); wiCheckSignedIn(); return; }
+  const data = await res.json();
+  if (!data.ok) {
+    statusEl.textContent = `Upload rejected: ${data.error}`;
+    return;
+  }
+  statusEl.textContent = `Staged crawl #${data.crawlId} -- review the summary below, then publish when ready.`;
+  wiLoadCrawlHistory();
+}
+
+async function wiPublish() {
+  const summary = document.getElementById('wiValidationSummary');
+  const crawlId = summary.dataset.crawlId;
+  if (!crawlId) return;
+  const token = wiAdminToken();
+  const btn = document.getElementById('wiPublishBtn');
+  btn.disabled = true;
+  btn.textContent = 'Publishing…';
+  try {
+    const res = await fetch(`/admin/airport-search/crawls/${crawlId}/publish`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+    if (res.status === 403) { sessionStorage.removeItem('adminToken'); wiCheckSignedIn(); return; }
+    const data = await res.json();
+    if (!data.ok) { alert(`Publish failed: ${data.error}`); return; }
+    document.getElementById('wiUploadStatus').textContent = `Crawl #${crawlId} is now published and live in search.`;
+    wiLoadCrawlHistory();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Publish this crawl';
+  }
+}
+
+function wireWebsiteIntelligenceEvents() {
+  document.querySelectorAll('.ptab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.tab = btn.dataset.tab;
+      state.wiAdminMode = false;
+      render();
+      if (state.tab === 'website-intelligence') wiRunSearch();
+    });
+  });
+
+  document.getElementById('wiAdminLink').addEventListener('click', (e) => {
+    e.preventDefault();
+    state.wiAdminMode = true;
+    render();
+    wiCheckSignedIn();
+  });
+
+  document.getElementById('wiQuery').addEventListener('input', wiQueueSearch);
+  document.getElementById('wiQuery').addEventListener('keydown', (e) => { if (e.key === 'Enter') { clearTimeout(wiSearchDebounce); wiRunSearch(); } });
+
+  document.getElementById('wiSignInBtn').addEventListener('click', wiSignIn);
+  document.getElementById('wiTokenInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') wiSignIn(); });
+  document.getElementById('wiSignOutBtn').addEventListener('click', wiSignOut);
+
+  const dropzone = document.getElementById('wiDropzone');
+  const fileInput = document.getElementById('wiFileInput');
+  dropzone.addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', () => { if (fileInput.files[0]) wiUploadFile(fileInput.files[0]); });
+  dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('drag'); });
+  dropzone.addEventListener('dragleave', () => dropzone.classList.remove('drag'));
+  dropzone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropzone.classList.remove('drag');
+    const file = e.dataTransfer.files[0];
+    if (file) wiUploadFile(file);
+  });
+
+  document.getElementById('wiPublishBtn').addEventListener('click', wiPublish);
+}
+
 readStateFromUrl();
 wireEvents();
+wireWebsiteIntelligenceEvents();
 loadAll();
 loadTrends();
+applyProductTabVisibility();
+if (state.tab === 'website-intelligence') wiRunSearch();

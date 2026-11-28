@@ -13,6 +13,13 @@
 // import_airport.py preserves one point-in-time raw crawl per run (new
 // dated schema each time); airport_search is the one ongoing structured
 // index that monthly uploads keep adding to.
+//
+// Crawls are generations: at most one 'staged' (awaiting review/publish)
+// and at most one 'published' (what search reads) at a time, enforced by
+// partial unique indexes below. Publishing one crawl demotes the previous
+// published one to 'superseded' rather than deleting it -- its pages stay
+// in the database (never searched, never shown) so crawl history is
+// retained, per the "keep earlier crawl dates" requirement.
 const { Pool } = require('pg');
 
 const pool = new Pool({
@@ -26,30 +33,33 @@ async function initSchema() {
   await pool.query(`
     CREATE SCHEMA IF NOT EXISTS airport_search;
 
-    CREATE TABLE IF NOT EXISTS airport_search.uploads (
+    CREATE TABLE IF NOT EXISTS airport_search.crawls (
       id SERIAL PRIMARY KEY,
       site TEXT NOT NULL,
       crawl_date DATE NOT NULL,
       filename TEXT,
-      row_count INTEGER NOT NULL,
-      uploaded_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      status TEXT NOT NULL DEFAULT 'staged' CHECK (status IN ('staged', 'published', 'superseded', 'failed')),
+      pages_count INTEGER NOT NULL DEFAULT 0,
+      skipped_count INTEGER NOT NULL DEFAULT 0,
+      unresolved_count INTEGER NOT NULL DEFAULT 0,
+      skip_reasons JSONB,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      published_at TIMESTAMPTZ
     );
+    -- "At most one" rather than a boolean flag -- a constant-expression
+    -- partial unique index is what makes a second concurrent insert of the
+    -- same status fail at the database level, not just in application code.
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_crawls_one_published ON airport_search.crawls ((true)) WHERE status = 'published';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_crawls_one_staged ON airport_search.crawls ((true)) WHERE status = 'staged';
 
-    -- One row per crawled URL, upserted on re-upload. "verified" marks
-    -- whether this URL's content-to-URL link has actually been confirmed
-    -- (vs. carried over from a bulk import that couldn't verify every
-    -- association) -- only verified rows are ever returned by search.
     CREATE TABLE IF NOT EXISTS airport_search.pages (
       id SERIAL PRIMARY KEY,
-      url TEXT NOT NULL UNIQUE,
+      crawl_id INTEGER REFERENCES airport_search.crawls(id) ON DELETE CASCADE,
+      url TEXT NOT NULL,
       canonical_url TEXT,
       title TEXT,
       headings TEXT,
       body_text TEXT NOT NULL,
-      site TEXT NOT NULL,
-      crawl_date DATE NOT NULL,
-      verified BOOLEAN NOT NULL DEFAULT true,
-      upload_id INTEGER REFERENCES airport_search.uploads(id),
       search_vector tsvector GENERATED ALWAYS AS (
         setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
         setweight(to_tsvector('english', coalesce(headings, '')), 'B') ||
@@ -58,22 +68,102 @@ async function initSchema() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
-    CREATE INDEX IF NOT EXISTS idx_pages_search_vector ON airport_search.pages USING GIN (search_vector);
 
-    -- Rows that exist (so their source content is preserved) but whose
-    -- URL-to-content link couldn't be verified -- excluded from "pages"/
-    -- search entirely, kept here for later manual review instead.
     CREATE TABLE IF NOT EXISTS airport_search.unresolved_pages (
       id SERIAL PRIMARY KEY,
+      crawl_id INTEGER REFERENCES airport_search.crawls(id) ON DELETE CASCADE,
       candidate_path TEXT NOT NULL,
       reason TEXT NOT NULL,
       body_text TEXT,
-      site TEXT NOT NULL,
-      crawl_date DATE NOT NULL,
-      upload_id INTEGER REFERENCES airport_search.uploads(id),
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
+
+    -- CREATE TABLE IF NOT EXISTS above is a no-op when "pages"/
+    -- "unresolved_pages" already exist from the pre-crawl-generations flat
+    -- schema, so crawl_id (and everything past it) needs an explicit ADD
+    -- COLUMN IF NOT EXISTS rather than relying on the CREATE TABLE's shape.
+    ALTER TABLE airport_search.pages ADD COLUMN IF NOT EXISTS crawl_id INTEGER REFERENCES airport_search.crawls(id) ON DELETE CASCADE;
+    ALTER TABLE airport_search.unresolved_pages ADD COLUMN IF NOT EXISTS crawl_id INTEGER REFERENCES airport_search.crawls(id) ON DELETE CASCADE;
+
+    -- Title/heading-only vector, used to rank those matches strictly ahead
+    -- of body-only matches (see search() below) rather than relying on
+    -- ts_rank's blended score alone, which doesn't guarantee that ordering
+    -- for a page with many body-text occurrences vs. one title match.
+    ALTER TABLE airport_search.pages ADD COLUMN IF NOT EXISTS title_heading_vector tsvector
+      GENERATED ALWAYS AS (
+        setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
+        setweight(to_tsvector('english', coalesce(headings, '')), 'B')
+      ) STORED;
+
+    CREATE INDEX IF NOT EXISTS idx_pages_search_vector ON airport_search.pages USING GIN (search_vector);
+    CREATE INDEX IF NOT EXISTS idx_pages_title_heading_vector ON airport_search.pages USING GIN (title_heading_vector);
+    CREATE INDEX IF NOT EXISTS idx_pages_crawl_id ON airport_search.pages (crawl_id);
+    CREATE INDEX IF NOT EXISTS idx_unresolved_crawl_id ON airport_search.unresolved_pages (crawl_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_pages_crawl_url ON airport_search.pages (crawl_id, url);
   `);
+
+  await migrateLegacyFlatSchema();
+}
+
+// One-time, idempotent migration from the pre-crawl-generations shape (one
+// flat "pages" table upserted by URL, a "uploads" bookkeeping table) into
+// the crawl-generations shape above. Safe to run on every boot: it only
+// acts when it finds pages.site (a column that only exists in the old
+// shape) still present, and does nothing once migrated. The old "uploads"
+// table is left in place afterward, unused but harmless, rather than
+// dropped -- it's redundant bookkeeping, not crawl content, but dropping a
+// table that isn't ours to assume is unneeded is a needless risk.
+async function migrateLegacyFlatSchema() {
+  const { rows } = await pool.query(`
+    SELECT column_name FROM information_schema.columns
+    WHERE table_schema = 'airport_search' AND table_name = 'pages' AND column_name = 'site'
+  `);
+  if (rows.length === 0) return;
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const lastUpload = await client.query(`SELECT site, crawl_date, filename FROM airport_search.uploads ORDER BY id DESC LIMIT 1`);
+    const pageCount = await client.query(`SELECT count(*)::int AS n FROM airport_search.pages`);
+    const unresolvedCount = await client.query(`SELECT count(*)::int AS n FROM airport_search.unresolved_pages`);
+
+    let crawlId;
+    if (lastUpload.rows.length > 0) {
+      const { site, crawl_date, filename } = lastUpload.rows[0];
+      const inserted = await client.query(
+        `INSERT INTO airport_search.crawls (site, crawl_date, filename, status, pages_count, unresolved_count, published_at)
+         VALUES ($1, $2, $3, 'published', $4, $5, now()) RETURNING id`,
+        [site, crawl_date, filename, pageCount.rows[0].n, unresolvedCount.rows[0].n]
+      );
+      crawlId = inserted.rows[0].id;
+    } else {
+      // No prior upload recorded at all (schema existed but nothing was
+      // ever imported) -- nothing to attribute existing rows to, and there
+      // shouldn't be any pages rows in this case either.
+      crawlId = null;
+    }
+
+    await client.query(`UPDATE airport_search.pages SET crawl_id = $1 WHERE crawl_id IS NULL`, [crawlId]);
+    await client.query(`UPDATE airport_search.unresolved_pages SET crawl_id = $1 WHERE crawl_id IS NULL`, [crawlId]);
+
+    await client.query(`ALTER TABLE airport_search.pages DROP CONSTRAINT IF EXISTS pages_url_key`);
+    await client.query(`ALTER TABLE airport_search.pages DROP COLUMN IF EXISTS site`);
+    await client.query(`ALTER TABLE airport_search.pages DROP COLUMN IF EXISTS crawl_date`);
+    await client.query(`ALTER TABLE airport_search.pages DROP COLUMN IF EXISTS verified`);
+    await client.query(`ALTER TABLE airport_search.pages DROP COLUMN IF EXISTS upload_id`);
+    await client.query(`ALTER TABLE airport_search.unresolved_pages DROP COLUMN IF EXISTS site`);
+    await client.query(`ALTER TABLE airport_search.unresolved_pages DROP COLUMN IF EXISTS crawl_date`);
+    await client.query(`ALTER TABLE airport_search.unresolved_pages DROP COLUMN IF EXISTS upload_id`);
+
+    await client.query('COMMIT');
+    console.log(`[airportSearch/db] migrated legacy flat schema -> crawl ${crawlId} (published)`);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 async function initSchemaWithRetry(maxAttempts = 10, delayMs = 3000) {
@@ -89,57 +179,150 @@ async function initSchemaWithRetry(maxAttempts = 10, delayMs = 3000) {
   }
 }
 
-async function recordUpload({ site, crawlDate, filename, rowCount }) {
-  const res = await pool.query(
-    `INSERT INTO airport_search.uploads (site, crawl_date, filename, row_count) VALUES ($1,$2,$3,$4) RETURNING id`,
-    [site, crawlDate, filename, rowCount]
-  );
-  return res.rows[0].id;
+async function getStagedCrawl() {
+  const res = await pool.query(`SELECT * FROM airport_search.crawls WHERE status = 'staged'`);
+  return res.rows[0] || null;
 }
 
-async function upsertPage({ url, canonicalUrl, title, headings, bodyText, site, crawlDate, uploadId }) {
+async function getPublishedCrawl() {
+  const res = await pool.query(`SELECT * FROM airport_search.crawls WHERE status = 'published'`);
+  return res.rows[0] || null;
+}
+
+async function listCrawls() {
+  const res = await pool.query(`SELECT * FROM airport_search.crawls ORDER BY id DESC`);
+  return res.rows;
+}
+
+// Stages a new crawl generation. If an unpublished ('staged') crawl already
+// exists, it's replaced (deleted, cascading to its pages/unresolved rows)
+// rather than left to accumulate -- a re-upload before publishing is a
+// retry, not a second pending crawl. The currently published crawl (if any)
+// is untouched and stays fully searchable throughout.
+async function stageCrawl({ site, crawlDate, filename }) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`DELETE FROM airport_search.crawls WHERE status = 'staged'`);
+    const res = await client.query(
+      `INSERT INTO airport_search.crawls (site, crawl_date, filename, status) VALUES ($1,$2,$3,'staged') RETURNING id`,
+      [site, crawlDate, filename || null]
+    );
+    await client.query('COMMIT');
+    return res.rows[0].id;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function finalizeStagedCrawlCounts(crawlId, { pagesCount, skippedCount, unresolvedCount, skipReasons }) {
   await pool.query(
-    `INSERT INTO airport_search.pages (url, canonical_url, title, headings, body_text, site, crawl_date, upload_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-     ON CONFLICT (url) DO UPDATE SET
-       canonical_url = EXCLUDED.canonical_url,
-       title = EXCLUDED.title,
-       headings = EXCLUDED.headings,
-       body_text = EXCLUDED.body_text,
-       site = EXCLUDED.site,
-       crawl_date = EXCLUDED.crawl_date,
-       verified = true,
-       upload_id = EXCLUDED.upload_id,
-       updated_at = now()`,
-    [url, canonicalUrl || null, title || null, headings || null, bodyText, site, crawlDate, uploadId]
+    `UPDATE airport_search.crawls SET pages_count = $2, skipped_count = $3, unresolved_count = $4, skip_reasons = $5 WHERE id = $1`,
+    [crawlId, pagesCount, skippedCount, unresolvedCount, JSON.stringify(skipReasons || [])]
   );
 }
 
-async function insertUnresolved({ candidatePath, reason, bodyText, site, crawlDate, uploadId }) {
+async function markCrawlFailed(crawlId, error) {
+  await pool.query(`UPDATE airport_search.crawls SET status = 'failed', skip_reasons = $2 WHERE id = $1`, [crawlId, JSON.stringify({ error: String(error) })]);
+}
+
+// Promotes a staged crawl to published, demoting whatever was published
+// before it to 'superseded' (kept, never searched again) -- all in one
+// transaction so search never sees a moment with zero or two published
+// crawls.
+async function publishCrawl(crawlId) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const staged = await client.query(`SELECT id FROM airport_search.crawls WHERE id = $1 AND status = 'staged'`, [crawlId]);
+    if (staged.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return false;
+    }
+    await client.query(`UPDATE airport_search.crawls SET status = 'superseded' WHERE status = 'published'`);
+    await client.query(`UPDATE airport_search.crawls SET status = 'published', published_at = now() WHERE id = $1`, [crawlId]);
+    await client.query('COMMIT');
+    return true;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function insertPage({ crawlId, url, canonicalUrl, title, headings, bodyText }) {
   await pool.query(
-    `INSERT INTO airport_search.unresolved_pages (candidate_path, reason, body_text, site, crawl_date, upload_id)
-     VALUES ($1,$2,$3,$4,$5,$6)`,
-    [candidatePath, reason, bodyText || null, site, crawlDate, uploadId]
+    `INSERT INTO airport_search.pages (crawl_id, url, canonical_url, title, headings, body_text)
+     VALUES ($1,$2,$3,$4,$5,$6)
+     ON CONFLICT (crawl_id, url) DO UPDATE SET
+       canonical_url = EXCLUDED.canonical_url, title = EXCLUDED.title, headings = EXCLUDED.headings,
+       body_text = EXCLUDED.body_text, updated_at = now()`,
+    [crawlId, url, canonicalUrl || null, title || null, headings || null, bodyText]
+  );
+}
+
+async function insertUnresolved({ crawlId, candidatePath, reason, bodyText }) {
+  await pool.query(
+    `INSERT INTO airport_search.unresolved_pages (crawl_id, candidate_path, reason, body_text) VALUES ($1,$2,$3,$4)`,
+    [crawlId, candidatePath, reason, bodyText || null]
   );
 }
 
 // websearch_to_tsquery handles quoted phrases ("15 minutes free") and plain
 // words the way a search box user expects, without callers needing to build
-// tsquery syntax themselves. ts_headline returns the matched snippet with
-// <mark> around hits, for the dashboard-side highlight.
+// tsquery syntax themselves ('english' lowercases/stems both sides, so
+// matching is already case-insensitive). ts_headline returns the matched
+// snippet with <mark> around hits.
+//
+// Only ever reads the currently published crawl -- a staged crawl being
+// reviewed is never searchable, and a superseded one stays in the database
+// but out of results, matching "retain earlier crawl dates" without making
+// them live.
+//
+// Results are grouped by canonical URL (falling back to the page's own URL
+// when it has no canonical) so that, e.g., a bare-domain and www. copy of
+// the same page show up as one result with every source URL retained
+// underneath, rather than as visually duplicate entries. Title/heading
+// matches are ranked strictly ahead of body-only matches (matched_in_title
+// is the primary sort key), then by ts_rank within each group.
 async function search(q, { limit = 20 } = {}) {
+  const published = await getPublishedCrawl();
+  if (!published) {
+    return { hasPublishedCrawl: false, crawlDate: null, results: [] };
+  }
   const res = await pool.query(
-    `SELECT url, canonical_url AS "canonicalUrl", title, site, crawl_date AS "crawlDate",
-            ts_rank(search_vector, query) AS rank,
-            ts_headline('english', body_text, query,
-              'StartSel=<mark>, StopSel=</mark>, MaxFragments=1, MaxWords=35, MinWords=15') AS snippet
-     FROM airport_search.pages, websearch_to_tsquery('english', $1) query
-     WHERE search_vector @@ query
-     ORDER BY rank DESC
+    `WITH ranked AS (
+       SELECT p.url, p.canonical_url, p.title, p.headings,
+              c.site, c.crawl_date,
+              COALESCE(NULLIF(p.canonical_url, ''), p.url) AS group_key,
+              (p.title_heading_vector @@ query) AS matched_in_title,
+              ts_rank(p.search_vector, query) AS rank,
+              ts_headline('english', p.body_text, query,
+                'StartSel=<mark>, StopSel=</mark>, MaxFragments=1, MaxWords=35, MinWords=15') AS snippet
+       FROM airport_search.pages p
+       JOIN airport_search.crawls c ON c.id = p.crawl_id AND c.status = 'published'
+       CROSS JOIN websearch_to_tsquery('english', $1) query
+       WHERE p.search_vector @@ query
+     ),
+     best AS (
+       SELECT DISTINCT ON (group_key) *
+       FROM ranked
+       ORDER BY group_key, matched_in_title DESC, rank DESC
+     )
+     SELECT best.url, best.canonical_url AS "canonicalUrl", best.title, best.site,
+            best.crawl_date AS "crawlDate", best.matched_in_title AS "matchedInTitle",
+            best.rank, best.snippet,
+            (SELECT array_agg(DISTINCT r.url) FROM ranked r WHERE r.group_key = best.group_key) AS "groupUrls"
+     FROM best
+     ORDER BY best.matched_in_title DESC, best.rank DESC
      LIMIT $2`,
     [q, limit]
   );
-  return res.rows;
+  return { hasPublishedCrawl: true, crawlDate: published.crawl_date, results: res.rows };
 }
 
 // Introspection-based (not hardcoded to a specific table shape), so this
@@ -164,8 +347,14 @@ module.exports = {
   pool,
   initSchema,
   initSchemaWithRetry,
-  recordUpload,
-  upsertPage,
+  getStagedCrawl,
+  getPublishedCrawl,
+  listCrawls,
+  stageCrawl,
+  finalizeStagedCrawlCounts,
+  markCrawlFailed,
+  publishCrawl,
+  insertPage,
   insertUnresolved,
   search,
   exportAllTables

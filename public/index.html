@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Melbourne Airport Mentions</title>
+<title>Melair Assistant</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 <style>
   :root{--navy:#071d49;--blue:#1467e8;--sky:#eaf3ff;--ink:#162033;--muted:#68758a;--line:#dfe5ee;--bg:#f4f7fb;--card:#fff;--green:#14804a;--red:#c43d3d;--amber:#a96408;--purple:#7257d5;--radius:14px}
@@ -138,7 +138,71 @@
   .visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}
   a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
   .cards-mobile{display:none}
+
+  .producttabs{background:var(--navy);display:flex;align-items:center;justify-content:space-between;padding:10px 20px;flex-wrap:wrap;gap:10px}
+  .producttabs .productbrand{display:flex;align-items:center;gap:10px;color:#fff}
+  .producttabs .productbrand .brandmark{display:grid;place-items:center;width:30px;height:30px;border-radius:9px;background:#fff;color:var(--navy);font-weight:800;font-size:13px}
+  .producttabs .productbrand .names{line-height:1.25}
+  .producttabs .productbrand strong{font-size:15px;display:block}
+  .producttabs .productbrand small{color:#b8c6e1;font-size:11px}
+  .ptabs{display:flex;gap:4px;background:rgba(255,255,255,.08);border-radius:10px;padding:3px}
+  .ptab{border:0;background:transparent;color:#c9d4e7;padding:9px 16px;border-radius:8px;cursor:pointer;font-weight:650;font-size:13px}
+  .ptab.active{background:#fff;color:var(--navy)}
+  .ptab:hover:not(.active){color:#fff}
+
+  .wi-shell{min-height:calc(100vh - 54px);background:var(--bg)}
+  .wi-content{max-width:860px;margin:0 auto;padding:40px 24px 60px}
+  .wi-header{text-align:center;margin-bottom:26px}
+  .wi-header h1{font-size:24px;margin:0 0 6px}
+  .wi-header p{margin:0;color:var(--muted);font-size:13.5px}
+  .wi-searchbox{position:relative}
+  .wi-searchbox input{width:100%;height:54px;border:1px solid var(--line);border-radius:12px;padding:0 48px 0 46px;font-size:15px;background:#fff;box-shadow:0 1px 3px rgba(18,39,75,.06)}
+  .wi-searchbox:before{content:'⌕';position:absolute;left:17px;top:50%;transform:translateY(-52%);font-size:22px;color:var(--muted)}
+  .wi-searchhelp{margin:9px 2px 0;color:var(--muted);font-size:12px}
+  .wi-searchhelp code{background:#eaf0fb;color:var(--navy);padding:1px 6px;border-radius:5px;font-size:11.5px}
+  .wi-results{margin-top:22px;display:flex;flex-direction:column;gap:12px}
+  .wi-result{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:16px 18px;box-shadow:0 1px 2px rgba(18,39,75,.03)}
+  .wi-result h3{margin:0 0 4px;font-size:14.5px}
+  .wi-result h3 a{color:#14274d;text-decoration:none}
+  .wi-result h3 a:hover{text-decoration:underline}
+  .wi-result .wi-url{display:block;color:var(--blue);font-size:11.5px;word-break:break-all;margin-bottom:7px}
+  .wi-result .wi-snippet{color:#44506a;font-size:13px;line-height:1.5}
+  .wi-result .wi-snippet mark{background:#fff1b8;color:inherit;padding:0 2px;border-radius:2px}
+  .wi-result .wi-meta{margin-top:9px;display:flex;gap:12px;flex-wrap:wrap;color:var(--muted);font-size:11.5px}
+  .wi-result .wi-dupes{margin-top:7px;color:var(--muted);font-size:11.5px}
+  .wi-result .wi-dupes a{color:var(--blue)}
+  .wi-status{margin-top:14px;color:var(--muted);font-size:12px}
+  .wi-count{color:var(--muted);font-size:12.5px;margin:16px 2px 0}
+  .wi-adminlink{position:absolute;top:14px;right:20px;font-size:12px;color:var(--muted);text-decoration:none}
+  .wi-adminlink:hover{color:var(--blue)}
+
+  .wi-admin{max-width:760px;margin:0 auto;padding:40px 24px 60px}
+  .wi-signin{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:24px;max-width:380px;margin:60px auto 0;text-align:center}
+  .wi-signin h2{margin:0 0 6px;font-size:16px}
+  .wi-signin p{margin:0 0 14px;color:var(--muted);font-size:12.5px}
+  .wi-signin input{width:100%;height:40px;border:1px solid var(--line);border-radius:8px;padding:0 11px;margin-bottom:10px}
+  .wi-signin .error{color:var(--red);font-size:12px;margin-top:8px}
+  .crawl-history{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:10px}
+  .crawl-history th{text-align:left;padding:8px 10px;color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:.05em;border-bottom:1px solid var(--line)}
+  .crawl-history td{padding:9px 10px;border-bottom:1px solid #ebeff4;vertical-align:top}
+  .status-pill{display:inline-flex;padding:3px 9px;border-radius:999px;font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.03em}
+  .status-pill.published{background:#e9f8ef;color:#187544}
+  .status-pill.staged{background:#eaf3ff;color:#145bbb}
+  .status-pill.superseded{background:#eef1f5;color:#556174}
+  .status-pill.failed{background:#ffeded;color:#ad2f2f}
+  .dropzone{border:2px dashed var(--line);border-radius:var(--radius);padding:30px;text-align:center;background:#fff;cursor:pointer}
+  .dropzone.drag{border-color:var(--blue);background:var(--sky)}
+  .dropzone p{margin:0;color:var(--muted);font-size:13px}
+  .validation-summary{background:#fff;border:1px solid var(--line);border-radius:var(--radius);padding:18px;margin-top:16px}
+  .validation-summary .vrow{display:flex;justify-content:space-between;padding:7px 0;border-top:1px solid var(--line);font-size:13px}
+  .validation-summary .vrow:first-child{border-top:0}
+  .validation-summary .vlabel{color:var(--muted)}
+  .validation-summary .vvalue{font-weight:700}
+  .skip-reasons{margin-top:10px;max-height:160px;overflow:auto;font-size:11.5px;color:var(--muted);background:#f8fafc;border-radius:8px;padding:10px 12px}
+  .skip-reasons div{padding:2px 0}
+
   @media(max-width:1100px){.shell{grid-template-columns:72px 1fr}.brand span,.client,.nav a span,.sync span{display:none}.nav a{text-align:center}.filters{grid-template-columns:repeat(3,1fr)}.kpis{grid-template-columns:repeat(3,1fr)}.grid{grid-template-columns:1fr}}
+  @media(max-width:720px){.producttabs .productbrand small{display:none}}
   @media(max-width:720px){
     .shell{display:block}.sidebar{display:none}.topbar{padding:12px 16px}.content{padding:14px 14px 30px}
     .filters{grid-template-columns:1fr 1fr}.search{grid-column:1/-1}.kpis{grid-template-columns:1fr 1fr}.kpi:last-child{grid-column:1/-1}
@@ -152,7 +216,17 @@
 </style>
 </head>
 <body>
-<div class="shell">
+<div class="producttabs">
+  <div class="productbrand">
+    <div class="brandmark">MA</div>
+    <div class="names"><strong>Melair Assistant</strong><small>Melbourne Airport Intelligence Tool</small></div>
+  </div>
+  <div class="ptabs" role="tablist" aria-label="Product area">
+    <button class="ptab" data-tab="mentions" type="button" role="tab">Mentions &amp; Sentiment</button>
+    <button class="ptab" data-tab="website-intelligence" type="button" role="tab">Website Intelligence</button>
+  </div>
+</div>
+<div class="shell" id="mentionsTab">
   <aside class="sidebar">
     <div class="brand"><div class="brandmark">BA</div><span>Brand Assistant</span></div>
     <div class="client"><small>Tracking workspace</small><strong>Melbourne Airport</strong></div>
@@ -312,6 +386,73 @@
     </div>
   </main>
 </div>
+
+<div class="wi-shell" id="wiTab" hidden>
+  <section id="wiSearchView" style="position:relative">
+    <a class="wi-adminlink" href="#" id="wiAdminLink">Admin: Upload Crawl</a>
+    <div class="wi-content">
+      <div class="wi-header">
+        <h1>Website Intelligence</h1>
+        <p>Search the crawled Melbourne Airport website -- page titles, headings and page text</p>
+      </div>
+      <div class="wi-searchbox">
+        <input id="wiQuery" type="text" placeholder="Search words or phrases across the Melbourne Airport website" autocomplete="off" />
+      </div>
+      <p class="wi-searchhelp">Searches are case-insensitive. Wrap a phrase in quotes for an exact match, e.g. <code>"15 minutes free"</code> -- otherwise each word is matched on its own.</p>
+      <div id="wiStatus" class="wi-status"></div>
+      <div id="wiCount" class="wi-count" hidden></div>
+      <div id="wiResults" class="wi-results"></div>
+      <div class="empty" id="wiEmptyNoMatches" hidden>No pages match "<span id="wiEmptyQuery"></span>". Try a different word or phrase, or drop the quotes to match any of the words.</div>
+      <div class="empty" id="wiEmptyNoCrawl" hidden>No website crawl has been published yet. Once one is uploaded and published from Admin &rarr; Upload Crawl, it'll be searchable here.</div>
+    </div>
+  </section>
+
+  <section id="wiAdminView" hidden>
+    <div class="wi-admin">
+      <div id="wiSignedOut">
+        <div class="wi-signin">
+          <h2>Admin sign-in</h2>
+          <p>Enter the workspace admin token to upload and publish a website crawl.</p>
+          <input id="wiTokenInput" type="password" placeholder="Admin token" />
+          <button class="btn primary" id="wiSignInBtn" type="button" style="width:100%">Sign in</button>
+          <div class="error" id="wiSignInError" hidden></div>
+        </div>
+      </div>
+      <div id="wiSignedIn" hidden>
+        <div class="panelhead" style="padding:0 0 14px;">
+          <div><h2 style="margin:0;font-size:17px;">Upload Crawl</h2><p style="margin:4px 0 0;">Upload this month's prepared ZIP, review the validation summary, then publish it.</p></div>
+          <button class="btn" id="wiSignOutBtn" type="button">Sign out</button>
+        </div>
+
+        <div class="dropzone" id="wiDropzone">
+          <p><strong>Click to choose a file</strong> or drag a crawl ZIP here</p>
+          <input type="file" id="wiFileInput" accept=".zip" hidden />
+        </div>
+        <div id="wiUploadStatus" class="wi-status"></div>
+
+        <div class="validation-summary" id="wiValidationSummary" hidden>
+          <h3 style="margin:0 0 10px;font-size:14px;">Validation summary</h3>
+          <div class="vrow"><span class="vlabel">Pages accepted</span><span class="vvalue" id="vPagesAccepted">–</span></div>
+          <div class="vrow"><span class="vlabel">Rows skipped</span><span class="vvalue" id="vRowsSkipped">–</span></div>
+          <div class="vrow"><span class="vlabel">Unresolved associations</span><span class="vvalue" id="vUnresolved">–</span></div>
+          <div class="vrow"><span class="vlabel">Crawl date</span><span class="vvalue" id="vCrawlDate">–</span></div>
+          <div id="wiSkipReasons" class="skip-reasons" hidden></div>
+          <div style="margin-top:14px;display:flex;gap:10px;">
+            <button class="btn primary" id="wiPublishBtn" type="button">Publish this crawl</button>
+            <span style="color:var(--muted);font-size:12px;align-self:center;">The current published crawl stays live and searchable until you publish this one.</span>
+          </div>
+        </div>
+
+        <h3 style="font-size:14px;margin:26px 0 4px;">Crawl history</h3>
+        <table class="crawl-history">
+          <thead><tr><th>Crawl date</th><th>Status</th><th>Pages</th><th>Skipped</th><th>Unresolved</th><th>Uploaded</th></tr></thead>
+          <tbody id="wiCrawlHistory"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</div>
+
 <script src="app.js"></script>
 </body>
 </html>

@@ -1,0 +1,173 @@
+// DB-backed tests for the airport_search crawl-generations schema, gated on
+// TEST_AIRPORT_INTEL_DATABASE_URL (never AIRPORT_INTEL_DATABASE_URL) so
+// `npm test` can never touch a real/production database just because one
+// happens to be configured in the environment -- skipped entirely unless a
+// dedicated scratch database is explicitly provided.
+const { test, describe, before, beforeEach, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { Pool } = require('pg');
+
+const TEST_AIRPORT_INTEL_DATABASE_URL = process.env.TEST_AIRPORT_INTEL_DATABASE_URL;
+const skip = !TEST_AIRPORT_INTEL_DATABASE_URL ? 'set TEST_AIRPORT_INTEL_DATABASE_URL to a scratch database to run this suite' : false;
+
+describe('airport_search crawl generations (DB-backed)', { skip }, () => {
+  let db;
+
+  before(async () => {
+    process.env.AIRPORT_INTEL_DATABASE_URL = TEST_AIRPORT_INTEL_DATABASE_URL;
+    db = require('../src/airportSearch/db');
+    await db.pool.query('DROP SCHEMA IF EXISTS airport_search CASCADE');
+    await db.initSchema();
+  });
+
+  beforeEach(async () => {
+    await db.pool.query('TRUNCATE TABLE airport_search.crawls RESTART IDENTITY CASCADE');
+  });
+
+  after(async () => {
+    await db.pool.query('DROP SCHEMA IF EXISTS airport_search CASCADE');
+    await db.pool.end();
+  });
+
+  async function stagePublishedCrawl({ site = 'melbourneairport.com.au', crawlDate = '2026-11-27', pages = [] } = {}) {
+    const crawlId = await db.stageCrawl({ site, crawlDate, filename: 'test.zip' });
+    for (const page of pages) await db.insertPage({ crawlId, ...page });
+    await db.finalizeStagedCrawlCounts(crawlId, { pagesCount: pages.length, skippedCount: 0, unresolvedCount: 0, skipReasons: [] });
+    await db.publishCrawl(crawlId);
+    return crawlId;
+  }
+
+  test('a staged crawl is not searchable; publishing makes it searchable', async () => {
+    const crawlId = await db.stageCrawl({ site: 'melbourneairport.com.au', crawlDate: '2026-11-27', filename: 'a.zip' });
+    await db.insertPage({ crawlId, url: 'https://example.com/a', title: 'Alpha', headings: '', bodyText: 'parking info here' });
+
+    const beforePublish = await db.search('parking');
+    assert.equal(beforePublish.hasPublishedCrawl, false);
+    assert.equal(beforePublish.results.length, 0);
+
+    await db.publishCrawl(crawlId);
+    const afterPublish = await db.search('parking');
+    assert.equal(afterPublish.hasPublishedCrawl, true);
+    assert.equal(afterPublish.results.length, 1);
+    assert.equal(afterPublish.results[0].url, 'https://example.com/a');
+  });
+
+  test('publishing a new crawl supersedes (not deletes) the previous published one', async () => {
+    const first = await stagePublishedCrawl({ pages: [{ url: 'https://example.com/old', title: 'Old', headings: '', bodyText: 'old content' }] });
+    const second = await db.stageCrawl({ site: 'melbourneairport.com.au', crawlDate: '2026-12-27', filename: 'b.zip' });
+    await db.insertPage({ crawlId: second, url: 'https://example.com/new', title: 'New', headings: '', bodyText: 'new content' });
+    await db.finalizeStagedCrawlCounts(second, { pagesCount: 1, skippedCount: 0, unresolvedCount: 0, skipReasons: [] });
+    await db.publishCrawl(second);
+
+    const crawls = await db.listCrawls();
+    const firstRow = crawls.find((c) => c.id === first);
+    const secondRow = crawls.find((c) => c.id === second);
+    assert.equal(firstRow.status, 'superseded');
+    assert.equal(secondRow.status, 'published');
+
+    // the old page is still in the database (retained), just not searched
+    const { rows } = await db.pool.query('SELECT url FROM airport_search.pages WHERE crawl_id = $1', [first]);
+    assert.equal(rows.length, 1);
+    const results = await db.search('content');
+    assert.equal(results.results.length, 1);
+    assert.equal(results.results[0].url, 'https://example.com/new');
+  });
+
+  test('staging a new crawl before publishing replaces the previous staged one (retry, not duplicate)', async () => {
+    await db.stageCrawl({ site: 'melbourneairport.com.au', crawlDate: '2026-11-27', filename: 'retry1.zip' });
+    await db.stageCrawl({ site: 'melbourneairport.com.au', crawlDate: '2026-11-27', filename: 'retry2.zip' });
+    const crawls = await db.listCrawls();
+    const staged = crawls.filter((c) => c.status === 'staged');
+    assert.equal(staged.length, 1);
+    assert.equal(staged[0].filename, 'retry2.zip');
+  });
+
+  test('publishCrawl refuses a crawl id that is not currently staged', async () => {
+    const published = await db.publishCrawl(999999);
+    assert.equal(published, false);
+  });
+
+  test('canonical-duplicate grouping: bare and www copies of a page collapse into one result retaining both URLs', async () => {
+    await stagePublishedCrawl({
+      pages: [
+        { url: 'https://example.com/', canonicalUrl: 'https://www.example.com/', title: 'Home', headings: '', bodyText: 'airport parking' },
+        { url: 'https://www.example.com/', canonicalUrl: 'https://www.example.com/', title: 'Home', headings: '', bodyText: 'airport parking' }
+      ]
+    });
+    const { results } = await db.search('parking');
+    assert.equal(results.length, 1);
+    assert.deepEqual(results[0].groupUrls.sort(), ['https://example.com/', 'https://www.example.com/']);
+  });
+
+  test('title/heading matches are ranked strictly ahead of body-only matches', async () => {
+    await stagePublishedCrawl({
+      pages: [
+        { url: 'https://example.com/body-only', title: 'Unrelated', headings: '', bodyText: 'parking parking parking parking parking' },
+        { url: 'https://example.com/title-match', title: 'Parking', headings: '', bodyText: 'a single mention' }
+      ]
+    });
+    const { results } = await db.search('parking');
+    assert.equal(results.length, 2);
+    assert.equal(results[0].url, 'https://example.com/title-match');
+    assert.equal(results[0].matchedInTitle, true);
+    assert.equal(results[1].url, 'https://example.com/body-only');
+    assert.equal(results[1].matchedInTitle, false);
+  });
+
+  test('search is case-insensitive and supports exact-phrase and numeric queries', async () => {
+    await stagePublishedCrawl({
+      pages: [{ url: 'https://example.com/p', title: 'T1 Car Park', headings: '', bodyText: 'Get the first 15 minutes free at this car park.' }]
+    });
+    const mixedCase = await db.search('PaRkInG');
+    assert.equal(mixedCase.results.length, 1);
+    const phrase = await db.search('"15 minutes free"');
+    assert.equal(phrase.results.length, 1);
+    const noMatch = await db.search('"20 minutes free"');
+    assert.equal(noMatch.results.length, 0);
+  });
+
+  test('migrateLegacyFlatSchema backfills the old flat pages/uploads shape into one published crawl', async () => {
+    await db.pool.query('DROP SCHEMA IF EXISTS airport_search CASCADE');
+    await db.pool.query(`
+      CREATE SCHEMA airport_search;
+      CREATE TABLE airport_search.uploads (
+        id SERIAL PRIMARY KEY, site TEXT NOT NULL, crawl_date DATE NOT NULL, filename TEXT,
+        row_count INTEGER NOT NULL, uploaded_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      CREATE TABLE airport_search.pages (
+        id SERIAL PRIMARY KEY, url TEXT NOT NULL UNIQUE, canonical_url TEXT, title TEXT, headings TEXT,
+        body_text TEXT NOT NULL, site TEXT NOT NULL, crawl_date DATE NOT NULL, verified BOOLEAN NOT NULL DEFAULT true,
+        upload_id INTEGER REFERENCES airport_search.uploads(id),
+        search_vector tsvector GENERATED ALWAYS AS (to_tsvector('english', coalesce(body_text,''))) STORED,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      CREATE TABLE airport_search.unresolved_pages (
+        id SERIAL PRIMARY KEY, candidate_path TEXT NOT NULL, reason TEXT NOT NULL, body_text TEXT,
+        site TEXT NOT NULL, crawl_date DATE NOT NULL, upload_id INTEGER REFERENCES airport_search.uploads(id),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      INSERT INTO airport_search.uploads (site, crawl_date, filename, row_count) VALUES ('melbourneairport.com.au', '2026-11-27', 'legacy.zip', 1);
+      INSERT INTO airport_search.pages (url, title, body_text, site, crawl_date, upload_id) VALUES
+        ('https://example.com/legacy', 'Legacy', 'legacy body text', 'melbourneairport.com.au', '2026-11-27', 1);
+      INSERT INTO airport_search.unresolved_pages (candidate_path, reason, site, crawl_date, upload_id) VALUES
+        ('rendered_x.html', 'unverified', 'melbourneairport.com.au', '2026-11-27', 1);
+    `);
+
+    await db.initSchema();
+
+    const crawls = await db.listCrawls();
+    assert.equal(crawls.length, 1);
+    assert.equal(crawls[0].status, 'published');
+    assert.equal(crawls[0].pages_count, 1);
+    assert.equal(crawls[0].unresolved_count, 1);
+
+    const results = await db.search('legacy');
+    assert.equal(results.results.length, 1);
+    assert.equal(results.results[0].url, 'https://example.com/legacy');
+
+    // re-running init again must be a no-op (idempotent), not a second migration
+    await db.initSchema();
+    const crawlsAfterSecondInit = await db.listCrawls();
+    assert.equal(crawlsAfterSecondInit.length, 1);
+  });
+});

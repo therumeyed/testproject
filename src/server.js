@@ -14,7 +14,7 @@ const { computeWordFrequencies } = require('./wordFrequency');
 const { KEYWORD_GROUP, RELATED_QUERY_SEEDS, SERIES, fetchDailyData, fetchWeeklyData } = require('./trends');
 const { computeSeriesStats, computeYoY } = require('./trendsCalculations');
 const airportSearchDb = require('./airportSearch/db');
-const { applyUpload } = require('./airportSearch/ingest');
+const { stageUpload } = require('./airportSearch/ingest');
 
 const app = express();
 app.use(express.static(path.join(__dirname, '..', 'public')));
@@ -54,17 +54,73 @@ app.get('/health', (req, res) => res.json({ ok: true }));
 
 // Public search over the airport_search index -- same pipeline for the
 // initial bulk load and every monthly upload, so what's returned here is
-// always exactly what's in a verified, uploaded pages.csv row.
+// always exactly what's in a verified, uploaded pages.csv row from the
+// currently published crawl. hasPublishedCrawl lets the Website
+// Intelligence page distinguish "no crawl published yet" from "no matches
+// for this query" -- two different empty states.
 app.get('/api/airport-search/search', async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   const q = (req.query.q || '').trim();
-  if (!q) return res.status(400).json({ error: 'q is required' });
+  // An empty q isn't an error -- it's how the Website Intelligence page asks
+  // "is there anything published to search yet?" before the person has
+  // typed anything, so it can show the right empty state immediately.
+  if (!q) {
+    const published = await airportSearchDb.getPublishedCrawl();
+    return res.json({ ok: true, q: '', hasPublishedCrawl: !!published, crawlDate: published ? published.crawl_date : null, results: [] });
+  }
   try {
-    const results = await airportSearchDb.search(q);
-    res.json({ ok: true, q, results });
+    const { hasPublishedCrawl, crawlDate, results } = await airportSearchDb.search(q);
+    res.json({ ok: true, q, hasPublishedCrawl, crawlDate, results });
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message });
   }
+});
+
+// Admin token check, used by the browser-based sign-in form on the Upload
+// Crawl page -- confirms the token the person typed actually works before
+// the page stores it (in memory for the tab) and starts sending it as the
+// Bearer header on every admin call below. Doesn't create a server-side
+// session; the same bearer-token model as every other /admin route in this
+// app, just with a UI in front of it now.
+app.post('/admin/airport-search/login', requireAdmin, (req, res) => res.json({ ok: true }));
+
+// Stages a new crawl generation for review -- never touches the currently
+// published crawl, which stays fully searchable throughout. Raw ZIP body
+// (not multipart) keeps this a single streamed request with no extra
+// dependency; 200mb covers a crawl many times the size of the one this was
+// built against (~2.5MB zipped for ~1,900 pages).
+app.post('/admin/airport-search/crawls', requireAdmin, express.raw({ type: 'application/zip', limit: '200mb' }), async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+    return res.status(400).json({ error: 'request body must be a ZIP file with Content-Type: application/zip' });
+  }
+  try {
+    const summary = await stageUpload(req.body, req.get('X-Filename') || null);
+    res.json({ ok: true, ...summary });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
+// Crawl history for the admin Upload Crawl page: the staged (awaiting
+// review) crawl if any, the currently published one, and every earlier
+// (superseded/failed) generation -- never deleted, just no longer searched.
+app.get('/admin/airport-search/crawls', requireAdmin, async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const crawls = await airportSearchDb.listCrawls();
+  res.json({ ok: true, crawls });
+});
+
+// Promotes a staged crawl to published (and the previous published one to
+// superseded) in one transaction -- the explicit "publish" step the admin
+// page's reviewer clicks after reading the validation summary.
+app.post('/admin/airport-search/crawls/:id/publish', requireAdmin, async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'invalid crawl id' });
+  const published = await airportSearchDb.publishCrawl(id);
+  if (!published) return res.status(409).json({ ok: false, error: 'no staged crawl with that id is awaiting publish' });
+  res.json({ ok: true, crawlId: id });
 });
 
 app.get('/api/mentions', async (req, res) => {
@@ -445,23 +501,6 @@ app.post('/admin/backfill-categories', express.json(), requireAdmin, async (req,
     await updateCategory(c.id, { category: c.category, category_confidence: c.category_confidence });
   }
   res.json({ ok: true, attempted: rows.length, backfilled: classifications.length, lastId: rows[rows.length - 1].id, done: rows.length < 100 });
-});
-
-// Admin upload for both the initial bulk load and every monthly content
-// refresh of the airport_search index -- a versioned ZIP (manifest.json +
-// pages.csv, optionally unresolved.csv). Accepted whole or rejected whole;
-// see src/airportSearch/ingest.js for the validation rules.
-app.post('/admin/airport-search/upload', requireAdmin, express.raw({ type: 'application/zip', limit: '200mb' }), async (req, res) => {
-  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
-  if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
-    return res.status(400).json({ error: 'request body must be a ZIP file with Content-Type: application/zip' });
-  }
-  try {
-    const result = await applyUpload(req.body, req.get('X-Filename') || null);
-    res.json({ ok: true, ...result });
-  } catch (err) {
-    res.status(400).json({ ok: false, error: err.message });
-  }
 });
 
 // Full, admin-gated, read-only export of every table in the airport_search
