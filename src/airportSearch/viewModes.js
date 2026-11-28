@@ -32,12 +32,19 @@ function isHtmlResource(rec) {
   return !!rec.hasContent;
 }
 
-// Unknown indexability (no metadata ingested at all) is treated as
-// indexable, not excluded -- otherwise "Indexable Pages" would show
-// nothing for any crawl that never had internal_all.csv uploaded,
-// defeating the graceful-degradation the rest of this feature depends on.
-function isIndexable(rec) {
-  return rec.indexability == null || rec.indexability === 'Indexable';
+// Unknown indexability is only treated as indexable when NO metadata was
+// ingested for the crawl at all (crawlHasMetadata === false) -- otherwise
+// "Indexable Pages" would show nothing for any crawl that never had
+// internal_all.csv uploaded, defeating the graceful-degradation the rest
+// of this feature depends on. But once a crawl DOES have technical
+// metadata, a URL that simply has no matching metadata row (or an empty
+// indexability field) is a genuine unknown, not a confirmed indexable
+// page -- it must not be silently counted as one just because most other
+// URLs in the same crawl happen to have a verdict.
+function isIndexable(rec, crawlHasMetadata) {
+  if (rec.indexability === 'Indexable') return true;
+  if (rec.indexability === 'Non-Indexable') return false;
+  return !crawlHasMetadata;
 }
 
 function isCanonicalSelf(rec) {
@@ -65,6 +72,12 @@ function applyViewMode(universe, mode) {
     return { mode: normalized, records: htmlOnly };
   }
 
+  // Whether this crawl has ANY technical metadata at all -- computed once
+  // per call, crawl-wide, never per-URL, so a single unmatched URL in an
+  // otherwise fully-covered crawl is judged against "this crawl has real
+  // indexability data" rather than resetting to the no-metadata fallback.
+  const crawlHasMetadata = universe.some((rec) => rec.hasMetadata);
+
   // Group the whole universe (HTML and non-HTML alike) by canonical key
   // first, so each kept page's duplicateUrls reflects every raw URL in its
   // group, not just the HTML/indexable subset.
@@ -75,7 +88,7 @@ function applyViewMode(universe, mode) {
     groups.get(key).push(rec);
   }
 
-  const indexableHtml = htmlOnly.filter(isIndexable);
+  const indexableHtml = htmlOnly.filter((rec) => isIndexable(rec, crawlHasMetadata));
   const byGroup = new Map();
   for (const rec of indexableHtml) {
     const key = groupKeyOf(rec);

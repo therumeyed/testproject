@@ -118,6 +118,26 @@ describe('airport_search crawl generations (DB-backed)', { skip }, () => {
     assert.deepEqual(results[0].groupUrls.sort(), ['https://example.com/parking-promo', 'https://www.example.com/parking']);
   });
 
+  test('a URL with no matching metadata row is not preferred as "confirmed indexable" once the crawl has real metadata elsewhere', async () => {
+    const crawlId = await stagePublishedCrawl({
+      pages: [
+        // The canonical-self URL has no page_metadata row at all (e.g. it
+        // wasn't covered by this month's internal_all.csv export), but the
+        // crawl DOES have metadata for other URLs -- so its unknown
+        // indexability must not be assumed indexable just because it's the
+        // canonical target.
+        { url: 'https://www.example.com/parking', canonicalUrl: 'https://www.example.com/parking', title: 'Unrelated', headings: '', bodyText: 'parking parking parking parking parking' },
+        { url: 'https://example.com/parking-alt', canonicalUrl: 'https://www.example.com/parking', title: 'Unrelated', headings: '', bodyText: 'a single mention of parking' }
+      ]
+    });
+    // Only the non-canonical duplicate has a metadata row -- confirmed Indexable.
+    await db.insertPageMetadata({ crawlId, url: 'https://example.com/parking-alt', statusCode: 200, indexability: 'Indexable', canonicalUrl: 'https://www.example.com/parking' });
+
+    const { results } = await db.search('parking');
+    assert.equal(results.length, 1);
+    assert.equal(results[0].url, 'https://example.com/parking-alt');
+  });
+
   test('canonical-duplicate grouping falls back to relevance ordering when no page_metadata exists for the crawl (no indexability signal)', async () => {
     await stagePublishedCrawl({
       pages: [

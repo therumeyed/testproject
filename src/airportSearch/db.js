@@ -414,7 +414,17 @@ async function search(q, { limit = 20 } = {}) {
               c.site, c.crawl_date,
               COALESCE(NULLIF(p.canonical_url, ''), p.url) AS group_key,
               (p.canonical_url IS NULL OR p.canonical_url = '' OR p.canonical_url = p.url) AS is_canonical_self,
-              (m.indexability IS NULL OR m.indexability = 'Indexable') AS is_indexable,
+              -- An explicit verdict always wins. Otherwise, a URL with no
+              -- matching metadata row is only assumed indexable when this
+              -- crawl has NO technical metadata at all (graceful
+              -- degradation for a crawl with no internal_all.csv) -- once
+              -- the crawl does have metadata, an unmatched URL is a
+              -- genuine unknown and must not be preferred as if confirmed.
+              CASE
+                WHEN m.indexability = 'Indexable' THEN true
+                WHEN m.indexability = 'Non-Indexable' THEN false
+                ELSE NOT EXISTS (SELECT 1 FROM airport_search.page_metadata pm2 WHERE pm2.crawl_id = p.crawl_id)
+              END AS is_indexable,
               (p.title_heading_vector @@ query) AS matched_in_title,
               ts_rank(p.search_vector, query) AS rank,
               ts_headline('english', p.body_text, query,

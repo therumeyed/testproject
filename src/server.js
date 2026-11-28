@@ -41,6 +41,16 @@ function melbourneDateString(date) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Australia/Melbourne' }).format(date);
 }
 
+// Plain YYYY-MM-DD for a DATE-typed Postgres column (pg returns these as a
+// UTC-midnight JS Date) -- a crawl_date is a calendar day, not a moment in
+// time, so there is no timezone to convert it through; String(dateObject)
+// (what a naive csvEscape(v) does) would instead print the Date object's
+// full human-readable toString(), e.g. "Fri Nov 27 2026 00:00:00 GMT...".
+function dateOnly(d) {
+  if (d == null) return null;
+  return d instanceof Date ? d.toISOString().slice(0, 10) : String(d).slice(0, 10);
+}
+
 // Melbourne-calendar-day range covering [from, to], inclusive, as YYYY-MM-DD
 // strings -- used to zero-fill days with no mentions in the trend chart.
 function buildDayRange(from, to) {
@@ -211,7 +221,7 @@ app.get('/api/airport-search/inventory', async (req, res) => {
   };
   const page = Math.max(1, Number(req.query.page) || 1);
   const pageSize = Math.min(Math.max(Number(req.query.pageSize) || 50, 1), 500);
-  const filtered = queryInventory(records, crawl.crawl_date, filters);
+  const filtered = queryInventory(records, dateOnly(crawl.crawl_date), filters);
   const results = paginate(filtered, page, pageSize);
   // Scoped to the current view mode's record set (not the other filters),
   // so the dropdowns always offer every real option for what's actually
@@ -243,7 +253,7 @@ app.get('/api/airport-search/inventory/export', async (req, res) => {
     sortBy: req.query.sortBy || 'url',
     sortDir: req.query.sortDir === 'desc' ? 'desc' : 'asc'
   };
-  const filtered = queryInventory(records, crawl.crawl_date, filters);
+  const filtered = queryInventory(records, dateOnly(crawl.crawl_date), filters);
   const csvEscape = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const lines = [INVENTORY_COLUMNS.join(',')].concat(filtered.map((row) => INVENTORY_COLUMNS.map((c) => csvEscape(row[c])).join(',')));
   res.set('Content-Type', 'text/csv').set('Content-Disposition', 'attachment; filename="melbourne-airport-content-inventory.csv"');

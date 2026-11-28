@@ -24,8 +24,15 @@ describe('isHtmlResource / isIndexable / isCanonicalSelf', () => {
   test('falls back to hasContent when contentType is unavailable', () => {
     assert.equal(isHtmlResource(universe[5]), true);
   });
-  test('unknown indexability (no metadata) is treated as indexable', () => {
-    assert.equal(isIndexable(universe[5]), true);
+  test('unknown indexability is treated as indexable when the crawl has no metadata at all', () => {
+    assert.equal(isIndexable(universe[5], false), true);
+  });
+  test('unknown indexability is NOT treated as indexable once the crawl has real metadata', () => {
+    assert.equal(isIndexable(universe[5], true), false);
+  });
+  test('an explicit verdict always wins regardless of crawl-wide metadata coverage', () => {
+    assert.equal(isIndexable(universe[1], true), true); // Indexable
+    assert.equal(isIndexable(universe[0], false), false); // Non-Indexable
   });
   test('isCanonicalSelf is true only for the canonical target itself', () => {
     assert.equal(isCanonicalSelf(universe[0]), false);
@@ -74,6 +81,33 @@ describe('applyViewMode', () => {
   test('an invalid mode falls back to the default (indexable)', () => {
     const { mode } = applyViewMode(universe, 'nonsense');
     assert.equal(mode, 'indexable');
+  });
+});
+
+describe('applyViewMode with partial metadata coverage', () => {
+  // This crawl DOES have technical metadata (most records carry
+  // hasMetadata: true) -- one content page simply has no matching
+  // page_metadata row at all (hasMetadata: false, indexability: null),
+  // which is a genuine unknown, not "no metadata was ingested for this
+  // crawl". It must be excluded from Indexable Pages, unlike the
+  // no-metadata-at-all fixture above.
+  const partial = [
+    { url: 'https://example.com/known-indexable', canonicalUrl: null, indexability: 'Indexable', contentType: 'text/html', hasContent: true, hasMetadata: true },
+    { url: 'https://example.com/known-non-indexable', canonicalUrl: null, indexability: 'Non-Indexable', contentType: 'text/html', hasContent: true, hasMetadata: true },
+    { url: 'https://example.com/unmatched-unknown', canonicalUrl: null, indexability: null, contentType: null, hasContent: true, hasMetadata: false }
+  ];
+
+  test('a URL with no matching metadata row is excluded from Indexable Pages once the crawl has real metadata elsewhere', () => {
+    const { records } = applyViewMode(partial, 'indexable');
+    const urls = records.map((r) => r.url);
+    assert.ok(urls.includes('https://example.com/known-indexable'));
+    assert.ok(!urls.includes('https://example.com/known-non-indexable'));
+    assert.ok(!urls.includes('https://example.com/unmatched-unknown'));
+  });
+
+  test('allHtml mode still shows the unmatched URL (it is not hidden, only not counted as confirmed indexable)', () => {
+    const { records } = applyViewMode(partial, 'allHtml');
+    assert.ok(records.some((r) => r.url === 'https://example.com/unmatched-unknown'));
   });
 });
 

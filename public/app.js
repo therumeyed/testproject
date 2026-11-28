@@ -877,6 +877,14 @@ function formatCrawlDate(iso) {
   return new Date(iso).toLocaleDateString('en-AU', { timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric' });
 }
 
+// Plain YYYY-MM-DD for CSV exports specifically -- a machine-sortable,
+// locale-independent date, distinct from formatCrawlDate's human-readable
+// "27 Nov 2026" used for on-screen display.
+function csvCrawlDate(iso) {
+  if (!iso) return '';
+  return String(iso).slice(0, 10);
+}
+
 let wiSearchDebounce = null;
 let wiSearchSeq = 0;
 const WI_PAGE_SIZE = 20;
@@ -984,7 +992,7 @@ async function wiExportCsv() {
     const plainSnippet = (s) => (s || '').replace(/<\/?mark>/g, '');
     const lines = [cols.join(',')].concat((data.results || []).map((r) => cols.map((c) => {
       if (c === 'snippet') return csvEscape(plainSnippet(r.snippet));
-      if (c === 'crawlDate') return csvEscape(formatCrawlDate(r.crawlDate));
+      if (c === 'crawlDate') return csvEscape(csvCrawlDate(r.crawlDate));
       if (c === 'groupUrls') return csvEscape((r.groupUrls || []).join('; '));
       return csvEscape(r[c]);
     }).join(',')));
