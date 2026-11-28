@@ -18,7 +18,7 @@ const airportSearchDb = require('./airportSearch/db');
 const { stageUpload } = require('./airportSearch/ingest');
 const { buildDirectoryTree, serializeTree, flattenDirectories, collectPagesUnderDirectory } = require('./airportSearch/siteArchitecture');
 const { queryInventory, paginate, COLUMNS: INVENTORY_COLUMNS } = require('./airportSearch/contentInventory');
-const { applyViewMode, statLabelForUniqueGroups } = require('./airportSearch/viewModes');
+const { applyViewMode, statLabelForUniqueGroups, crawlHasMetadata } = require('./airportSearch/viewModes');
 
 const app = express();
 // The Website Architecture tree (src/airportSearch/siteArchitecture.js) can
@@ -122,6 +122,29 @@ app.post('/admin/airport-search/crawls', requireAdmin, express.raw({ type: 'appl
   if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
     return res.status(400).json({ error: 'request body must be a ZIP file with Content-Type: application/zip' });
   }
+  // Staging unconditionally replaces whatever crawl is currently staged
+  // (at most one can be staged at a time) -- so an upload that would
+  // silently discard another staged generation's pages/unresolved rows
+  // must be confirmed explicitly first, unless the admin already has.
+  if (req.get('X-Confirm-Replace-Staged') !== 'true') {
+    const existingStaged = await airportSearchDb.getStagedCrawl();
+    if (existingStaged) {
+      return res.status(409).json({
+        ok: false,
+        error: 'existing_staged_crawl',
+        message: 'A crawl is already staged and awaiting review. Uploading this file will permanently replace it.',
+        existingStagedCrawl: {
+          id: existingStaged.id,
+          crawlDate: existingStaged.crawl_date,
+          filename: existingStaged.filename,
+          pagesCount: existingStaged.pages_count,
+          unresolvedCount: existingStaged.unresolved_count,
+          metadataCount: existingStaged.metadata_count,
+          createdAt: existingStaged.created_at
+        }
+      });
+    }
+  }
   try {
     const summary = await stageUpload(req.body, req.get('X-Filename') || null);
     res.json({ ok: true, ...summary });
@@ -178,6 +201,10 @@ app.get('/api/airport-search/architecture', async (req, res) => {
   const directories = flattenDirectories(tree).map(({ children, ...d }) => d); // drop nested children, keep per-dir stats
   res.json({
     ok: true, hasPublishedCrawl: true, crawlDate: crawl.crawl_date, mode,
+    // Lets the UI tell "confirmed indexable" apart from "shown under the
+    // no-metadata fallback" -- this crawl has no technical metadata at
+    // all, so nothing in indexable mode has actually been verified.
+    indexabilityVerified: crawlHasMetadata(universe),
     uniqueGroupsLabel: statLabelForUniqueGroups(mode), stats, tree, directories
   });
 });
@@ -231,6 +258,7 @@ app.get('/api/airport-search/inventory', async (req, res) => {
   const contentTypes = [...new Set(records.map((r) => r.contentType).filter(Boolean))].sort();
   res.json({
     ok: true, hasPublishedCrawl: true, crawlDate: crawl.crawl_date, mode, columns: INVENTORY_COLUMNS,
+    indexabilityVerified: crawlHasMetadata(universe),
     totalCount: filtered.length, page, pageSize, results,
     facets: { statusCodes, indexabilityValues, contentTypes }
   });

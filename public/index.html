@@ -233,6 +233,7 @@
   .col-picker-menu label{display:flex;align-items:center;gap:8px;padding:5px 4px;font-size:12.5px;cursor:pointer}
   .wi-filters{display:grid;grid-template-columns:1.4fr repeat(4,minmax(120px,.8fr)) auto;gap:10px;margin-bottom:14px}
   .wi-viewmode{margin-bottom:16px;display:inline-flex}
+  .wi-notice{background:#fff8ea;border:1px solid #f3dca3;color:#8a5a00;border-radius:10px;padding:10px 14px;font-size:12.5px;margin-bottom:16px;max-width:760px}
   .wi-filters .control{width:100%;height:38px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:0 10px;color:var(--ink)}
   .unavailable{color:#a6adba;font-style:italic}
   #ciTable th{padding:7px 14px}
@@ -472,6 +473,7 @@
           <button data-viewmode="allHtml" type="button">All HTML Pages</button>
           <button data-viewmode="allResources" type="button">All Crawled Resources</button>
         </div>
+        <div class="wi-notice" id="waNotIndexableVerifiedNotice" hidden>No technical metadata (internal_all.csv) was ingested for this crawl, so indexability has not been verified -- this is showing every HTML page, not confirmed-indexable pages.</div>
         <section class="wa-stats" aria-label="Architecture stats">
           <article class="card kpi"><div class="label">Total crawled URLs</div><div class="value" id="waTotalUrls">–</div></article>
           <article class="card kpi"><div class="label" id="waUniqueGroupsLabel">Unique Website Pages</div><div class="value" id="waUniqueGroups">–</div></article>
@@ -533,6 +535,7 @@
           <button data-viewmode="allHtml" type="button">All HTML Pages</button>
           <button data-viewmode="allResources" type="button">All Crawled Resources</button>
         </div>
+        <div class="wi-notice" id="ciNotIndexableVerifiedNotice" hidden>No technical metadata (internal_all.csv) was ingested for this crawl, so indexability has not been verified -- this is showing every HTML page, not confirmed-indexable pages.</div>
         <section class="wi-filters" aria-label="Content Inventory filters">
           <div class="field search"><label for="ciQuery">Search</label><input class="control" id="ciQuery" placeholder="URL, title, H1 or meta description" /></div>
           <div class="field"><label for="ciDirectory">Directory</label><input class="control" id="ciDirectory" placeholder="/parking-product" /></div>

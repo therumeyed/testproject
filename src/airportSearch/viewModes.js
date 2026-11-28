@@ -55,6 +55,15 @@ function groupKeyOf(rec) {
   return rec.canonicalUrl || rec.url;
 }
 
+// Whether this crawl has ANY technical metadata ingested at all. When it
+// doesn't, nothing in 'indexable' mode has actually been verified
+// indexable -- it's shown under the graceful-degradation fallback only --
+// so callers use this to tell the person so, rather than letting
+// "Indexable Pages" imply a confirmed verdict that was never made.
+function crawlHasMetadata(universe) {
+  return universe.some((rec) => rec.hasMetadata);
+}
+
 // Applies one view mode to the full crawl universe, returning the mode
 // (normalized) and the filtered record list. In 'indexable' mode, each
 // kept record also carries `duplicateUrls` -- every other raw URL sharing
@@ -72,11 +81,11 @@ function applyViewMode(universe, mode) {
     return { mode: normalized, records: htmlOnly };
   }
 
-  // Whether this crawl has ANY technical metadata at all -- computed once
-  // per call, crawl-wide, never per-URL, so a single unmatched URL in an
-  // otherwise fully-covered crawl is judged against "this crawl has real
-  // indexability data" rather than resetting to the no-metadata fallback.
-  const crawlHasMetadata = universe.some((rec) => rec.hasMetadata);
+  // Computed once per call, crawl-wide, never per-URL, so a single
+  // unmatched URL in an otherwise fully-covered crawl is judged against
+  // "this crawl has real indexability data" rather than resetting to the
+  // no-metadata fallback.
+  const hasMetadata = crawlHasMetadata(universe);
 
   // Group the whole universe (HTML and non-HTML alike) by canonical key
   // first, so each kept page's duplicateUrls reflects every raw URL in its
@@ -88,7 +97,7 @@ function applyViewMode(universe, mode) {
     groups.get(key).push(rec);
   }
 
-  const indexableHtml = htmlOnly.filter((rec) => isIndexable(rec, crawlHasMetadata));
+  const indexableHtml = htmlOnly.filter((rec) => isIndexable(rec, hasMetadata));
   const byGroup = new Map();
   for (const rec of indexableHtml) {
     const key = groupKeyOf(rec);
@@ -115,6 +124,6 @@ function statLabelForUniqueGroups(mode) {
 
 module.exports = {
   VIEW_MODES, DEFAULT_VIEW_MODE, normalizeMode,
-  isHtmlResource, isIndexable, isCanonicalSelf, groupKeyOf,
+  isHtmlResource, isIndexable, isCanonicalSelf, groupKeyOf, crawlHasMetadata,
   applyViewMode, statLabelForUniqueGroups
 };

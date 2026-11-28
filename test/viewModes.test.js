@@ -1,6 +1,6 @@
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
-const { applyViewMode, isHtmlResource, isIndexable, isCanonicalSelf, statLabelForUniqueGroups } = require('../src/airportSearch/viewModes');
+const { applyViewMode, isHtmlResource, isIndexable, isCanonicalSelf, crawlHasMetadata, statLabelForUniqueGroups } = require('../src/airportSearch/viewModes');
 
 const universe = [
   // a canonical-duplicate pair: bare domain (non-indexable, canonicalized) + www (the real canonical target)
@@ -108,6 +108,16 @@ describe('applyViewMode with partial metadata coverage', () => {
   test('allHtml mode still shows the unmatched URL (it is not hidden, only not counted as confirmed indexable)', () => {
     const { records } = applyViewMode(partial, 'allHtml');
     assert.ok(records.some((r) => r.url === 'https://example.com/unmatched-unknown'));
+  });
+});
+
+describe('crawlHasMetadata', () => {
+  test('false when no record in the universe has a matching metadata row', () => {
+    assert.equal(crawlHasMetadata(universe), false);
+  });
+  test('true as soon as any record has one', () => {
+    const withOne = [...universe, { url: 'https://www.example.com/d', hasMetadata: true, indexability: 'Indexable' }];
+    assert.equal(crawlHasMetadata(withOne), true);
   });
 });
 

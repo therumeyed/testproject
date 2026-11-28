@@ -1079,6 +1079,7 @@ function waRender() {
   document.getElementById('waMaxDepth').textContent = stats.maxFolderDepth;
   document.getElementById('waUniqueGroupsLabel').textContent = state.waData.uniqueGroupsLabel || 'Unique Website Pages';
   document.querySelectorAll('#waViewMode button[data-viewmode]').forEach((b) => b.classList.toggle('on', b.dataset.viewmode === state.waViewMode));
+  document.getElementById('waNotIndexableVerifiedNotice').hidden = !(state.waViewMode === 'indexable' && state.waData.indexabilityVerified === false);
 
   document.querySelectorAll('.seg button[data-waview]').forEach((b) => b.classList.toggle('on', b.dataset.waview === state.waView));
   document.getElementById('waTreeView').hidden = state.waView !== 'tree';
@@ -1289,6 +1290,7 @@ function ciRender() {
   body.hidden = false;
 
   document.querySelectorAll('#ciViewMode button[data-viewmode]').forEach((b) => b.classList.toggle('on', b.dataset.viewmode === state.ciViewMode));
+  document.getElementById('ciNotIndexableVerifiedNotice').hidden = !(state.ciViewMode === 'indexable' && data.indexabilityVerified === false);
   ciPopulateFacets(data.facets);
   document.getElementById('ciCount').textContent = `${data.totalCount.toLocaleString()} matching URL${data.totalCount === 1 ? '' : 's'}`;
   ciRenderColumnsMenu();
@@ -1484,7 +1486,7 @@ function wiShowValidationSummary(crawl) {
   }
 }
 
-async function wiUploadFile(file) {
+async function wiUploadFile(file, confirmReplace) {
   const token = wiAdminToken();
   const statusEl = document.getElementById('wiUploadStatus');
   if (!file.name.toLowerCase().endsWith('.zip')) {
@@ -1494,13 +1496,25 @@ async function wiUploadFile(file) {
   statusEl.textContent = `Uploading and validating ${file.name}…`;
   document.getElementById('wiValidationSummary').hidden = true;
   const buf = await file.arrayBuffer();
-  const res = await fetch('/admin/airport-search/crawls', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/zip', 'X-Filename': file.name },
-    body: buf
-  });
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/zip', 'X-Filename': file.name };
+  if (confirmReplace) headers['X-Confirm-Replace-Staged'] = 'true';
+  const res = await fetch('/admin/airport-search/crawls', { method: 'POST', headers, body: buf });
   if (res.status === 403) { sessionStorage.removeItem('adminToken'); wiCheckSignedIn(); return; }
   const data = await res.json();
+  // Staging always replaces whatever crawl is currently staged -- so if
+  // one already exists, the admin must explicitly confirm the replacement
+  // before it's discarded, rather than it silently disappearing.
+  if (res.status === 409 && data.error === 'existing_staged_crawl') {
+    const existing = data.existingStagedCrawl;
+    const proceed = confirm(
+      `A crawl is already staged and awaiting review (${formatCrawlDate(existing.crawlDate)}, ${existing.pagesCount} page(s)` +
+      `${existing.filename ? `, "${existing.filename}"` : ''}).\n\n` +
+      'Uploading this file will permanently replace it. Continue?'
+    );
+    if (proceed) await wiUploadFile(file, true);
+    else statusEl.textContent = 'Upload cancelled -- the existing staged crawl was kept.';
+    return;
+  }
   if (!data.ok) {
     statusEl.textContent = `Upload rejected: ${data.error}`;
     return;
