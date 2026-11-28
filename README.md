@@ -207,6 +207,8 @@ GET /api/airport-search/search?q=<query>
 
 No auth required. `q` is parsed as a natural search-box query — plain words (case-insensitive), or an exact phrase in double quotes (e.g. `q="15 minutes free"`), numbers included either way. An empty `q` is also valid — it's how the page asks "is anything published yet?" without erroring. Each result includes `url`, `canonicalUrl`, `title`, `site`, `crawlDate`, `matchedInTitle`, `snippet` (with `<mark>` around matched text), and `groupUrls` (every source URL sharing this result's canonical URL).
 
+`limit` (default 20, max 10000) caps how many of the matching (post-grouping) pages come back; `totalCount` in the response is always the true number of matches, regardless of `limit` — that's what lets the UI show "Showing 20 of 143 matching pages" and offer a "Load More Results" button (which just re-requests with a bigger `limit`) and an "Export Search Results" button (which requests `limit=totalCount` to get everything in one call, not just what's on screen).
+
 ### Instructions for whoever prepares each month's file
 
 1. Run the site crawl (e.g. Screaming Frog) for melbourneairport.com.au and export its data, however you normally do that. Use the rendered (post-JavaScript) export for `body_text` where your tool produces both an original and a rendered version.

@@ -36,6 +36,9 @@ function escapeHtml(str) {
 const state = {
   tab: 'mentions',
   wiAdminMode: false,
+  wiLimit: 20,
+  wiLastQuery: '',
+  wiLastTotalCount: 0,
   view: 'overview',
   filters: { q: '', category: 'all', sentiment: 'all', source: 'all', days: 14 },
   page: 1,
@@ -867,8 +870,19 @@ function formatCrawlDate(iso) {
 
 let wiSearchDebounce = null;
 let wiSearchSeq = 0;
+const WI_PAGE_SIZE = 20;
+
+// "Load More" and "Export" both just re-run the same search with a bigger
+// limit (see search() in src/airportSearch/db.js) rather than tracking an
+// offset -- cheap at this dataset's size, and simpler to reason about than
+// merging separately-fetched pages client-side. wiLimit resets to the
+// initial page size on every new query; only "Load More" grows it.
+function wiResetPaging() {
+  state.wiLimit = WI_PAGE_SIZE;
+}
 
 function wiQueueSearch() {
+  wiResetPaging();
   clearTimeout(wiSearchDebounce);
   wiSearchDebounce = setTimeout(wiRunSearch, 300);
 }
@@ -880,7 +894,7 @@ async function wiRunSearch() {
   if (q) statusEl.textContent = 'Searching…';
   let data;
   try {
-    data = await fetch(`/api/airport-search/search?q=${encodeURIComponent(q)}`).then((r) => r.json());
+    data = await fetch(`/api/airport-search/search?q=${encodeURIComponent(q)}&limit=${state.wiLimit}`).then((r) => r.json());
   } catch (err) {
     if (seq === wiSearchSeq) statusEl.textContent = 'Search failed -- please try again.';
     return;
@@ -890,13 +904,21 @@ async function wiRunSearch() {
   wiRenderResults(q, data);
 }
 
+function wiLoadMore() {
+  state.wiLimit += WI_PAGE_SIZE;
+  wiRunSearch();
+}
+
 function wiRenderResults(q, data) {
   const resultsEl = document.getElementById('wiResults');
+  const countRow = document.getElementById('wiCountRow');
   const countEl = document.getElementById('wiCount');
+  const loadMoreRow = document.getElementById('wiLoadMoreRow');
   const noMatches = document.getElementById('wiEmptyNoMatches');
   const noCrawl = document.getElementById('wiEmptyNoCrawl');
   resultsEl.innerHTML = '';
-  countEl.hidden = true;
+  countRow.hidden = true;
+  loadMoreRow.hidden = true;
   noMatches.hidden = true;
   noCrawl.hidden = true;
 
@@ -911,8 +933,14 @@ function wiRenderResults(q, data) {
     return;
   }
 
-  countEl.hidden = false;
-  countEl.textContent = `${data.results.length} page${data.results.length === 1 ? '' : 's'} found`;
+  // Remembered for the Export button, which re-fetches everything at click
+  // time rather than exporting only what's currently rendered on screen.
+  state.wiLastQuery = q;
+  state.wiLastTotalCount = data.totalCount;
+
+  countRow.hidden = false;
+  countEl.textContent = `Showing ${data.results.length} of ${data.totalCount} matching page${data.totalCount === 1 ? '' : 's'}`;
+  loadMoreRow.hidden = data.results.length >= data.totalCount;
   resultsEl.innerHTML = data.results.map((r) => {
     const extraUrls = (r.groupUrls || []).filter((u) => u !== r.url);
     const dupes = extraUrls.length
@@ -926,6 +954,44 @@ function wiRenderResults(q, data) {
       ${dupes}
     </article>`;
   }).join('');
+}
+
+// Exports every matching page, not just the batch currently rendered on
+// screen -- re-fetches the same query with limit=totalCount (cheap at this
+// dataset's size) rather than exporting only what Load More has revealed
+// so far.
+async function wiExportCsv() {
+  const q = state.wiLastQuery;
+  const total = state.wiLastTotalCount;
+  if (!q || !total) return;
+  const btn = document.getElementById('wiExportBtn');
+  const originalText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Exporting…';
+  try {
+    const data = await fetch(`/api/airport-search/search?q=${encodeURIComponent(q)}&limit=${total}`).then((r) => r.json());
+    const cols = ['url', 'canonicalUrl', 'title', 'site', 'crawlDate', 'matchedInTitle', 'snippet', 'groupUrls'];
+    const csvEscape = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const plainSnippet = (s) => (s || '').replace(/<\/?mark>/g, '');
+    const lines = [cols.join(',')].concat((data.results || []).map((r) => cols.map((c) => {
+      if (c === 'snippet') return csvEscape(plainSnippet(r.snippet));
+      if (c === 'crawlDate') return csvEscape(formatCrawlDate(r.crawlDate));
+      if (c === 'groupUrls') return csvEscape((r.groupUrls || []).join('; '));
+      return csvEscape(r[c]);
+    }).join(',')));
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `melbourne-airport-website-search-${q.replace(/[^a-z0-9]+/gi, '-').slice(0, 40)}-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = originalText;
+  }
 }
 
 function wiAdminToken() {
@@ -1069,7 +1135,7 @@ function wireWebsiteIntelligenceEvents() {
       state.tab = btn.dataset.tab;
       state.wiAdminMode = false;
       render();
-      if (state.tab === 'website-intelligence') wiRunSearch();
+      if (state.tab === 'website-intelligence') { wiResetPaging(); wiRunSearch(); }
     });
   });
 
@@ -1081,7 +1147,11 @@ function wireWebsiteIntelligenceEvents() {
   });
 
   document.getElementById('wiQuery').addEventListener('input', wiQueueSearch);
-  document.getElementById('wiQuery').addEventListener('keydown', (e) => { if (e.key === 'Enter') { clearTimeout(wiSearchDebounce); wiRunSearch(); } });
+  document.getElementById('wiQuery').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { clearTimeout(wiSearchDebounce); wiResetPaging(); wiRunSearch(); }
+  });
+  document.getElementById('wiLoadMoreBtn').addEventListener('click', wiLoadMore);
+  document.getElementById('wiExportBtn').addEventListener('click', wiExportCsv);
 
   document.getElementById('wiSignInBtn').addEventListener('click', wiSignIn);
   document.getElementById('wiTokenInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') wiSignIn(); });
@@ -1109,4 +1179,4 @@ wireWebsiteIntelligenceEvents();
 loadAll();
 loadTrends();
 applyProductTabVisibility();
-if (state.tab === 'website-intelligence') wiRunSearch();
+if (state.tab === 'website-intelligence') { wiResetPaging(); wiRunSearch(); }

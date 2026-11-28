@@ -172,7 +172,9 @@
   .wi-result .wi-dupes{margin-top:7px;color:var(--muted);font-size:11.5px}
   .wi-result .wi-dupes a{color:var(--blue)}
   .wi-status{margin-top:14px;color:var(--muted);font-size:12px}
-  .wi-count{color:var(--muted);font-size:12.5px;margin:16px 2px 0}
+  .wi-count{color:var(--muted);font-size:12.5px}
+  .wi-count-row{margin:16px 2px 0;display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .wi-loadmore-row{display:flex;justify-content:center;margin:18px 0 4px}
   .wi-adminlink{position:absolute;top:14px;right:20px;font-size:12px;color:var(--muted);text-decoration:none}
   .wi-adminlink:hover{color:var(--blue)}
 
@@ -400,8 +402,14 @@
       </div>
       <p class="wi-searchhelp">Searches are case-insensitive. Wrap a phrase in quotes for an exact match, e.g. <code>"15 minutes free"</code> -- otherwise each word is matched on its own.</p>
       <div id="wiStatus" class="wi-status"></div>
-      <div id="wiCount" class="wi-count" hidden></div>
+      <div id="wiCountRow" class="wi-count-row" hidden>
+        <span id="wiCount" class="wi-count"></span>
+        <button class="btn" id="wiExportBtn" type="button">Export Search Results</button>
+      </div>
       <div id="wiResults" class="wi-results"></div>
+      <div id="wiLoadMoreRow" class="wi-loadmore-row" hidden>
+        <button class="btn" id="wiLoadMoreBtn" type="button">Load More Results</button>
+      </div>
       <div class="empty" id="wiEmptyNoMatches" hidden>No pages match "<span id="wiEmptyQuery"></span>". Try a different word or phrase, or drop the quotes to match any of the words.</div>
       <div class="empty" id="wiEmptyNoCrawl" hidden>No website crawl has been published yet. Once one is uploaded and published from Admin &rarr; Upload Crawl, it'll be searchable here.</div>
     </div>

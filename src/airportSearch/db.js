@@ -300,6 +300,12 @@ async function insertUnresolved({ crawlId, candidatePath, reason, bodyText }) {
 // underneath, rather than as visually duplicate entries. Title/heading
 // matches are ranked strictly ahead of body-only matches (matched_in_title
 // is the primary sort key), then by ts_rank within each group.
+//
+// `limit` is the only paging knob -- "load more" and "export everything"
+// both just re-run this with a larger limit (cheap at this dataset's size,
+// a few thousand pages at most) rather than tracking an offset client-side.
+// `totalCount` is the true number of matching (post-grouping) pages, not
+// just how many rows this call happened to return.
 async function search(q, { limit = 20 } = {}) {
   const published = await getPublishedCrawl();
   if (!published) {
@@ -327,13 +333,20 @@ async function search(q, { limit = 20 } = {}) {
      SELECT best.url, best.canonical_url AS "canonicalUrl", best.title, best.site,
             best.crawl_date AS "crawlDate", best.matched_in_title AS "matchedInTitle",
             best.rank, best.snippet,
-            (SELECT array_agg(DISTINCT r.url) FROM ranked r WHERE r.group_key = best.group_key) AS "groupUrls"
+            (SELECT array_agg(DISTINCT r.url) FROM ranked r WHERE r.group_key = best.group_key) AS "groupUrls",
+            count(*) OVER() AS "totalCount"
      FROM best
      ORDER BY best.matched_in_title DESC, best.rank DESC
      LIMIT $2`,
     [q, limit]
   );
-  return { hasPublishedCrawl: true, crawlDate: published.crawl_date, results: res.rows };
+  // count(*) OVER() runs before LIMIT clips the row set, so it reflects the
+  // true number of matching (post-grouping) pages regardless of how many
+  // rows this particular call asked for -- but it's naturally absent when
+  // there are zero matching rows to attach it to.
+  const totalCount = res.rows.length > 0 ? Number(res.rows[0].totalCount) : 0;
+  const results = res.rows.map(({ totalCount: _omit, ...row }) => row);
+  return { hasPublishedCrawl: true, crawlDate: published.crawl_date, totalCount, results };
 }
 
 // Introspection-based (not hardcoded to a specific table shape), so this

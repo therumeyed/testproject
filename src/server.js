@@ -58,19 +58,27 @@ app.get('/health', (req, res) => res.json({ ok: true }));
 // currently published crawl. hasPublishedCrawl lets the Website
 // Intelligence page distinguish "no crawl published yet" from "no matches
 // for this query" -- two different empty states.
+// limit defaults to 20 (the initial page of results shown in the UI) but
+// can be raised by the caller -- "Load More Results" re-requests with a
+// bigger limit, and "Export Search Results" requests limit=totalCount to
+// get everything in one call. Capped well above any realistic crawl size
+// here (a few thousand pages) rather than left fully open-ended.
+const MAX_SEARCH_LIMIT = 10000;
+
 app.get('/api/airport-search/search', async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   const q = (req.query.q || '').trim();
+  const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), MAX_SEARCH_LIMIT);
   // An empty q isn't an error -- it's how the Website Intelligence page asks
   // "is there anything published to search yet?" before the person has
   // typed anything, so it can show the right empty state immediately.
   if (!q) {
     const published = await airportSearchDb.getPublishedCrawl();
-    return res.json({ ok: true, q: '', hasPublishedCrawl: !!published, crawlDate: published ? published.crawl_date : null, results: [] });
+    return res.json({ ok: true, q: '', hasPublishedCrawl: !!published, crawlDate: published ? published.crawl_date : null, totalCount: 0, results: [] });
   }
   try {
-    const { hasPublishedCrawl, crawlDate, results } = await airportSearchDb.search(q);
-    res.json({ ok: true, q, hasPublishedCrawl, crawlDate, results });
+    const { hasPublishedCrawl, crawlDate, totalCount, results } = await airportSearchDb.search(q, { limit });
+    res.json({ ok: true, q, hasPublishedCrawl, crawlDate, totalCount, results });
   } catch (err) {
     res.status(502).json({ ok: false, error: err.message });
   }

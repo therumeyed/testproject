@@ -126,6 +126,30 @@ describe('airport_search crawl generations (DB-backed)', { skip }, () => {
     assert.equal(noMatch.results.length, 0);
   });
 
+  test('totalCount reflects the true number of matching (post-grouping) pages, independent of limit', async () => {
+    const pages = [];
+    for (let i = 0; i < 26; i++) {
+      pages.push({ url: `https://example.com/p${i}`, title: `Parking page ${i}`, headings: '', bodyText: 'parking information' });
+    }
+    await stagePublishedCrawl({ pages });
+
+    const firstPage = await db.search('parking', { limit: 20 });
+    assert.equal(firstPage.results.length, 20);
+    assert.equal(firstPage.totalCount, 26);
+
+    const allResults = await db.search('parking', { limit: 40 });
+    assert.equal(allResults.results.length, 26);
+    assert.equal(allResults.totalCount, 26);
+
+    // growing the limit must not reorder or drop the earlier results
+    const firstPageUrls = firstPage.results.map((r) => r.url);
+    const sameUrlsInSamePositions = firstPageUrls.every((u, i) => allResults.results[i].url === u);
+    assert.ok(sameUrlsInSamePositions, 'first 20 results must stay stable when limit grows');
+
+    const noMatch = await db.search('zzzznotfound');
+    assert.equal(noMatch.totalCount, 0);
+  });
+
   test('migrateLegacyFlatSchema backfills the old flat pages/uploads shape into one published crawl', async () => {
     await db.pool.query('DROP SCHEMA IF EXISTS airport_search CASCADE');
     await db.pool.query(`
