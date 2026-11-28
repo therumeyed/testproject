@@ -150,6 +150,7 @@ describe('airport_search crawl generations (DB-backed)', { skip }, () => {
       INSERT INTO airport_search.pages (url, title, body_text, site, crawl_date, upload_id) VALUES
         ('https://example.com/legacy', 'Legacy', 'legacy body text', 'melbourneairport.com.au', '2026-11-27', 1);
       INSERT INTO airport_search.unresolved_pages (candidate_path, reason, site, crawl_date, upload_id) VALUES
+        ('rendered_x.html', 'unverified', 'melbourneairport.com.au', '2026-11-27', 1),
         ('rendered_x.html', 'unverified', 'melbourneairport.com.au', '2026-11-27', 1);
     `);
 
@@ -159,7 +160,14 @@ describe('airport_search crawl generations (DB-backed)', { skip }, () => {
     assert.equal(crawls.length, 1);
     assert.equal(crawls[0].status, 'published');
     assert.equal(crawls[0].pages_count, 1);
+    // the old insertUnresolved() had no ON CONFLICT, so a re-upload before
+    // this migration could leave duplicate rows per candidate_path (this
+    // was found in production itself via the pre-migration export) --
+    // migration must dedupe these, not carry the duplicate forward.
     assert.equal(crawls[0].unresolved_count, 1);
+
+    const { rows: unresolvedRows } = await db.pool.query('SELECT * FROM airport_search.unresolved_pages WHERE crawl_id = $1', [crawls[0].id]);
+    assert.equal(unresolvedRows.length, 1);
 
     const results = await db.search('legacy');
     assert.equal(results.results.length, 1);

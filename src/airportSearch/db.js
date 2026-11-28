@@ -124,6 +124,17 @@ async function migrateLegacyFlatSchema() {
   try {
     await client.query('BEGIN');
 
+    // The old insertUnresolved() had no ON CONFLICT (unlike upsertPage()), so
+    // a re-upload before this migration appended a second identical row per
+    // candidate_path rather than replacing it -- confirmed in production via
+    // a pre-migration export (327 unique paths, each duplicated once, byte-
+    // identical content both times). Keep the latest (highest id) per path.
+    await client.query(`
+      DELETE FROM airport_search.unresolved_pages a
+      USING airport_search.unresolved_pages b
+      WHERE a.candidate_path = b.candidate_path AND a.id < b.id
+    `);
+
     const lastUpload = await client.query(`SELECT site, crawl_date, filename FROM airport_search.uploads ORDER BY id DESC LIMIT 1`);
     const pageCount = await client.query(`SELECT count(*)::int AS n FROM airport_search.pages`);
     const unresolvedCount = await client.query(`SELECT count(*)::int AS n FROM airport_search.unresolved_pages`);
