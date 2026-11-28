@@ -36,6 +36,7 @@ function escapeHtml(str) {
 const state = {
   tab: 'mentions',
   wiAdminMode: false,
+  wiPane: 'search',
   wiLimit: 20,
   wiLastQuery: '',
   wiLastTotalCount: 0,
@@ -162,6 +163,11 @@ function applyProductTabVisibility() {
   document.querySelectorAll('.ptab').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
   document.getElementById('wiSearchView').hidden = state.tab === 'website-intelligence' && state.wiAdminMode;
   document.getElementById('wiAdminView').hidden = !(state.tab === 'website-intelligence' && state.wiAdminMode);
+
+  document.querySelectorAll('.wi-subtab').forEach((b) => b.classList.toggle('active', b.dataset.wipane === state.wiPane));
+  document.getElementById('wiPaneSearch').hidden = state.wiPane !== 'search';
+  document.getElementById('wiPaneArchitecture').hidden = state.wiPane !== 'architecture';
+  document.getElementById('wiPaneInventory').hidden = state.wiPane !== 'inventory';
 }
 
 function applyViewVisibility() {
@@ -994,6 +1000,319 @@ async function wiExportCsv() {
   }
 }
 
+// ---------------------------------------------------------------------
+// Website Architecture -- a directory hierarchy built purely from the
+// published crawl's URL paths (src/airportSearch/siteArchitecture.js on the
+// server). "Folder depth" here is never the same thing as a page's own
+// "crawl depth" (Screaming Frog's link-distance figure, shown on the page
+// rows themselves) -- the two are kept visually and semantically separate
+// throughout. Nothing here claims to know real internal-linking
+// relationships; URL nesting is just URL nesting.
+// ---------------------------------------------------------------------
+
+async function waLoad() {
+  document.getElementById('waBody').hidden = true;
+  document.getElementById('waEmptyNoCrawl').hidden = true;
+  state.waData = await fetch('/api/airport-search/architecture').then((r) => r.json());
+  state.waExpandedPaths = state.waExpandedPaths || new Set();
+  state.waView = state.waView || 'tree';
+  state.waCurrentDir = state.waCurrentDir || '/';
+  waRender();
+}
+
+function waFindNode(node, path) {
+  if (node.path === path) return node;
+  for (const c of node.children) {
+    const found = waFindNode(c, path);
+    if (found) return found;
+  }
+  return null;
+}
+
+function waCollectPages(node) {
+  let pages = [...node.directPages];
+  for (const c of node.children) pages = pages.concat(waCollectPages(c));
+  return pages;
+}
+
+function waMatchesFilter(node) {
+  const f = (state.waDirFilterText || '').trim().toLowerCase();
+  if (!f) return true;
+  return node.path.toLowerCase().includes(f) || node.name.toLowerCase().includes(f);
+}
+
+function waNodeOrDescendantMatches(node) {
+  if (waMatchesFilter(node)) return true;
+  return node.children.some(waNodeOrDescendantMatches);
+}
+
+function waRender() {
+  const noCrawl = document.getElementById('waEmptyNoCrawl');
+  const body = document.getElementById('waBody');
+  if (!state.waData || !state.waData.hasPublishedCrawl) {
+    noCrawl.hidden = false;
+    body.hidden = true;
+    return;
+  }
+  noCrawl.hidden = true;
+  body.hidden = false;
+
+  const { stats } = state.waData;
+  document.getElementById('waTotalUrls').textContent = stats.totalCrawledUrls.toLocaleString();
+  document.getElementById('waUniqueGroups').textContent = stats.uniqueCanonicalGroups.toLocaleString();
+  document.getElementById('waDirCount').textContent = stats.directoryCount.toLocaleString();
+  document.getElementById('waMaxDepth').textContent = stats.maxFolderDepth;
+
+  document.querySelectorAll('.seg button[data-waview]').forEach((b) => b.classList.toggle('on', b.dataset.waview === state.waView));
+  document.getElementById('waTreeView').hidden = state.waView !== 'tree';
+  document.getElementById('waDirSizeView').hidden = state.waView !== 'dirsize';
+  document.getElementById('waTableView').hidden = state.waView !== 'table';
+
+  if (state.waView === 'tree') waRenderTree();
+  else if (state.waView === 'dirsize') waRenderDirSize();
+  else waRenderTable();
+
+  waRenderDirDetail();
+}
+
+function waRenderTree() {
+  const container = document.getElementById('waTree');
+  const html = waRenderTreeNode(state.waData.tree, true);
+  container.innerHTML = html || '<div class="empty">No directories match this filter.</div>';
+}
+
+function waRenderTreeNode(node, isRoot) {
+  if (!isRoot && !waNodeOrDescendantMatches(node)) return '';
+  const isDirectory = node.children.length > 0;
+
+  // A leaf path segment (no deeper URLs under it) is just a page -- or a
+  // couple of duplicate URLs sharing one canonical group -- never a real
+  // folder, so it's rendered as a page row directly, with no trailing "/"
+  // or expand caret implying there's a folder here to open.
+  if (!isRoot && !isDirectory) {
+    return node.directPages.map((p) => `
+      <div class="wa-tree-row">
+        <span class="wa-caret"></span>
+        <a class="wa-page-name" href="${escapeHtml(p.url)}" target="_blank" rel="noopener">${escapeHtml(p.url.replace(/^https?:\/\//, ''))}</a>
+        <span class="wa-counts">${p.statusCode ? `<span>${p.statusCode}</span>` : ''}${p.indexability ? `<span>${escapeHtml(p.indexability)}</span>` : ''}</span>
+      </div>`).join('');
+  }
+
+  const filtering = !!(state.waDirFilterText || '').trim();
+  const expanded = isRoot || filtering || state.waExpandedPaths.has(node.path);
+  const caret = expanded ? '▾' : '▸';
+  const rowHtml = isRoot ? '' : `
+    <div class="wa-tree-row" data-dirpath="${escapeHtml(node.path)}">
+      <span class="wa-caret">${caret}</span>
+      <span class="wa-name">${escapeHtml(node.name)}/</span>
+      <span class="wa-counts"><span>${node.urlCount} URL${node.urlCount === 1 ? '' : 's'}</span><span>${node.pageGroupCount} page${node.pageGroupCount === 1 ? '' : 's'}</span></span>
+    </div>`;
+  let childrenHtml = '';
+  if (expanded) {
+    const pagesHtml = node.directPages.map((p) => `
+      <div class="wa-tree-row">
+        <span class="wa-caret"></span>
+        <a class="wa-page-name" href="${escapeHtml(p.url)}" target="_blank" rel="noopener">${escapeHtml(p.url.replace(/^https?:\/\//, ''))}</a>
+        <span class="wa-counts">${p.statusCode ? `<span>${p.statusCode}</span>` : ''}${p.indexability ? `<span>${escapeHtml(p.indexability)}</span>` : ''}</span>
+      </div>`).join('');
+    const dirsHtml = node.children
+      .filter((c) => isRoot || waNodeOrDescendantMatches(c))
+      .map((c) => waRenderTreeNode(c, false)).join('');
+    childrenHtml = `<div class="wa-tree-children">${pagesHtml}${dirsHtml}</div>`;
+  }
+  return rowHtml + childrenHtml;
+}
+
+function waRenderDirSize() {
+  const container = document.getElementById('waDirSize');
+  const current = waFindNode(state.waData.tree, state.waCurrentDir) || state.waData.tree;
+  const dirs = current.children.filter((c) => c.isDirectory && waMatchesFilter(c));
+  const maxCount = Math.max(1, ...dirs.map((d) => d.urlCount));
+  const upLink = current.path !== '/' ? ` &middot; <a href="#" id="waDirSizeUp">&uarr; up to parent</a>` : '';
+  const header = `<div style="margin-bottom:10px;font-size:12.5px;color:var(--muted);">Showing subdirectories of <strong>${escapeHtml(current.path)}</strong>${upLink}</div>`;
+  const rows = dirs.map((d) => `
+    <div class="wa-dirsize-row" data-dirpath="${escapeHtml(d.path)}" style="cursor:pointer;">
+      <span>${escapeHtml(d.name)}/</span>
+      <span>${d.urlCount}</span>
+      <div class="wa-dirsize-bar"><i style="width:${Math.round((d.urlCount / maxCount) * 100)}%"></i></div>
+      <span style="color:var(--muted)">${d.pageGroupCount} pages</span>
+    </div>`).join('');
+  const pagesNote = current.directPages.length
+    ? `<p style="color:var(--muted);font-size:12px;margin:10px 2px 0;">+ ${current.directPages.length} page(s) directly in this directory (see detail panel below)</p>`
+    : '';
+  container.innerHTML = header + (rows || '<div class="empty">No subdirectories here.</div>') + pagesNote;
+}
+
+function waRenderTable() {
+  const tbody = document.getElementById('waTableBody');
+  const filtered = state.waData.directories.filter(waMatchesFilter);
+  tbody.innerHTML = filtered.map((d) => `
+    <tr data-dirpath="${escapeHtml(d.path)}" style="cursor:pointer;">
+      <td>${escapeHtml(d.path)}</td>
+      <td>${d.depth}</td>
+      <td>${d.urlCount}</td>
+      <td>${d.pageGroupCount}</td>
+      <td><a href="#">View</a></td>
+    </tr>`).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:16px;">No directories match this filter.</td></tr>';
+}
+
+function waRenderDirDetail() {
+  const panel = document.getElementById('waDirDetail');
+  if (!state.waCurrentDir || state.waCurrentDir === '/') {
+    panel.hidden = true;
+    return;
+  }
+  const node = waFindNode(state.waData.tree, state.waCurrentDir);
+  if (!node) {
+    panel.hidden = true;
+    return;
+  }
+  const pages = waCollectPages(node);
+  panel.hidden = false;
+  document.getElementById('waDirDetailTitle').textContent = node.path;
+  document.getElementById('waDirDetailSub').textContent =
+    `${pages.length} URL(s) in this directory and its subdirectories${pages.length > 200 ? ' (showing first 200 -- export CSV for all)' : ''}`;
+  document.getElementById('waDirExportBtn').onclick = () => {
+    window.location.href = `/api/airport-search/architecture/export?dir=${encodeURIComponent(node.path)}`;
+  };
+  const unavailable = '<span class="unavailable">Not available</span>';
+  document.getElementById('waDirDetailRows').innerHTML = pages.slice(0, 200).map((p) => `
+    <tr>
+      <td><a href="${escapeHtml(p.url)}" target="_blank" rel="noopener">${escapeHtml(p.url)}</a></td>
+      <td>${p.title ? escapeHtml(p.title) : unavailable}</td>
+      <td>${p.statusCode != null ? p.statusCode : unavailable}</td>
+      <td>${p.indexability ? escapeHtml(p.indexability) : unavailable}</td>
+    </tr>`).join('');
+}
+
+// ---------------------------------------------------------------------
+// Content Inventory -- a searchable/sortable/paginated table over the same
+// URL universe as Website Architecture. A column with no data for a row
+// (no page_metadata ingested, or that Screaming Frog export didn't include
+// it) renders as "Not available", never blank or guessed.
+// ---------------------------------------------------------------------
+
+const CI_COLUMN_LABELS = {
+  url: 'URL', title: 'Title', h1: 'H1', metaDescription: 'Meta description', directory: 'Directory',
+  statusCode: 'Status code', indexability: 'Indexability', indexabilityStatus: 'Indexability status',
+  canonicalUrl: 'Canonical URL', wordCount: 'Word count', crawlDepth: 'Crawl depth',
+  internalInlinks: 'Internal inlinks', contentType: 'Content type', crawlDate: 'Crawl date'
+};
+const CI_DEFAULT_VISIBLE = ['url', 'title', 'directory', 'statusCode', 'indexability', 'wordCount', 'crawlDepth', 'internalInlinks', 'crawlDate'];
+
+function ciQueryString(extra) {
+  const p = new URLSearchParams();
+  if (state.ciQuery) p.set('q', state.ciQuery);
+  if (state.ciDirectory) p.set('directory', state.ciDirectory);
+  if (state.ciStatusCode) p.set('statusCode', state.ciStatusCode);
+  if (state.ciIndexability) p.set('indexability', state.ciIndexability);
+  p.set('sortBy', state.ciSortBy);
+  p.set('sortDir', state.ciSortDir);
+  Object.entries(extra || {}).forEach(([k, v]) => p.set(k, v));
+  return p.toString();
+}
+
+async function ciLoad() {
+  if (!state.ciVisibleColumns) state.ciVisibleColumns = new Set(CI_DEFAULT_VISIBLE);
+  state.ciSortBy = state.ciSortBy || 'url';
+  state.ciSortDir = state.ciSortDir || 'asc';
+  state.ciPage = 1;
+  await ciFetch();
+}
+
+async function ciFetch() {
+  const qs = ciQueryString({ page: state.ciPage, pageSize: 50 });
+  const data = await fetch(`/api/airport-search/inventory?${qs}`).then((r) => r.json());
+  state.ciData = data;
+  ciRender();
+}
+
+function ciRender() {
+  const noCrawl = document.getElementById('ciEmptyNoCrawl');
+  const body = document.getElementById('ciBody');
+  const data = state.ciData;
+  if (!data || !data.hasPublishedCrawl) {
+    noCrawl.hidden = false;
+    body.hidden = true;
+    return;
+  }
+  noCrawl.hidden = true;
+  body.hidden = false;
+
+  ciPopulateFacets(data.facets);
+  document.getElementById('ciCount').textContent = `${data.totalCount.toLocaleString()} matching URL${data.totalCount === 1 ? '' : 's'}`;
+  ciRenderColumnsMenu();
+  ciRenderTable(data);
+  ciRenderPager(data);
+}
+
+function ciPopulateFacets(facets) {
+  if (!facets) return;
+  const statusSelect = document.getElementById('ciStatusCode');
+  if (statusSelect.dataset.populated !== 'true') {
+    statusSelect.insertAdjacentHTML('beforeend', facets.statusCodes.map((c) => `<option value="${c}">${c}</option>`).join(''));
+    statusSelect.dataset.populated = 'true';
+  }
+  const indexSelect = document.getElementById('ciIndexability');
+  if (indexSelect.dataset.populated !== 'true') {
+    indexSelect.insertAdjacentHTML('beforeend', facets.indexabilityValues.map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join(''));
+    indexSelect.dataset.populated = 'true';
+  }
+}
+
+function ciRenderColumnsMenu() {
+  const menu = document.getElementById('ciColumnsMenu');
+  if (menu.dataset.built === 'true') return;
+  menu.innerHTML = Object.keys(CI_COLUMN_LABELS).map((col) => `
+    <label><input type="checkbox" data-col="${col}" ${state.ciVisibleColumns.has(col) ? 'checked' : ''} ${col === 'url' ? 'disabled' : ''}/> ${CI_COLUMN_LABELS[col]}</label>
+  `).join('');
+  menu.dataset.built = 'true';
+}
+
+function ciFormatCell(col, value) {
+  const unavailable = '<span class="unavailable">Not available</span>';
+  if (value === null || value === undefined || value === '') return unavailable;
+  if (col === 'crawlDate') return escapeHtml(formatCrawlDate(value));
+  if (col === 'url' || col === 'canonicalUrl') return `<a href="${escapeHtml(value)}" target="_blank" rel="noopener">${escapeHtml(value)}</a>`;
+  return escapeHtml(String(value));
+}
+
+function ciRenderTable(data) {
+  const cols = Object.keys(CI_COLUMN_LABELS).filter((c) => state.ciVisibleColumns.has(c));
+  const head = document.getElementById('ciTableHead');
+  head.innerHTML = cols.map((c) => {
+    const sorted = state.ciSortBy === c;
+    const arrow = sorted ? (state.ciSortDir === 'asc' ? ' ▲' : ' ▼') : '';
+    return `<th data-sortcol="${c}" style="cursor:pointer;">${CI_COLUMN_LABELS[c]}${arrow}</th>`;
+  }).join('');
+  const tbody = document.getElementById('ciTableBody');
+  tbody.innerHTML = (data.results || []).map((row) => `
+    <tr>${cols.map((c) => `<td>${ciFormatCell(c, row[c])}</td>`).join('')}</tr>
+  `).join('') || `<tr><td colspan="${cols.length}" style="text-align:center;color:var(--muted);padding:20px;">No URLs match these filters.</td></tr>`;
+}
+
+// Mirrors renderPager()'s layout/behavior for the Mentions table, applied
+// to Content Inventory's own paginated result set.
+function ciRenderPager(data) {
+  const totalPages = Math.max(1, Math.ceil(data.totalCount / data.pageSize));
+  const cur = data.page;
+  document.getElementById('ciPagerSummary').textContent = data.totalCount > 0
+    ? `Showing ${(cur - 1) * data.pageSize + 1}-${Math.min(cur * data.pageSize, data.totalCount)} of ${data.totalCount}`
+    : '';
+  const pageNumbers = [];
+  const start = Math.max(1, cur - 2);
+  const end = Math.min(totalPages, start + 4);
+  for (let i = start; i <= end; i++) pageNumbers.push(i);
+  document.getElementById('ciPager').innerHTML =
+    `<button type="button" data-page="${cur - 1}" ${cur <= 1 ? 'disabled' : ''} aria-label="Previous page">‹</button>` +
+    pageNumbers.map((n) => `<button type="button" class="${n === cur ? 'on' : ''}" data-page="${n}">${n}</button>`).join('') +
+    `<button type="button" data-page="${cur + 1}" ${cur >= totalPages ? 'disabled' : ''} aria-label="Next page">›</button>`;
+}
+
+function ciExportCsv() {
+  window.location.href = `/api/airport-search/inventory/export?${ciQueryString()}`;
+}
+
 function wiAdminToken() {
   return sessionStorage.getItem('adminToken') || '';
 }
@@ -1135,7 +1454,7 @@ function wireWebsiteIntelligenceEvents() {
       state.tab = btn.dataset.tab;
       state.wiAdminMode = false;
       render();
-      if (state.tab === 'website-intelligence') { wiResetPaging(); wiRunSearch(); }
+      if (state.tab === 'website-intelligence') wiLoadCurrentPane();
     });
   });
 
@@ -1144,6 +1463,61 @@ function wireWebsiteIntelligenceEvents() {
     state.wiAdminMode = true;
     render();
     wiCheckSignedIn();
+  });
+
+  document.querySelectorAll('.wi-subtab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.wiPane = btn.dataset.wipane;
+      state.wiAdminMode = false;
+      render();
+      wiLoadCurrentPane();
+    });
+  });
+
+  document.querySelectorAll('.seg button[data-waview]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.waView = btn.dataset.waview;
+      waRender();
+    });
+  });
+
+  document.getElementById('waDirFilter').addEventListener('input', (e) => {
+    state.waDirFilterText = e.target.value;
+    waRender();
+  });
+
+  document.getElementById('waExportRootBtn').addEventListener('click', () => {
+    window.location.href = '/api/airport-search/architecture/export?dir=' + encodeURIComponent('/');
+  });
+
+  document.getElementById('waTree').addEventListener('click', (e) => {
+    const row = e.target.closest('.wa-tree-row[data-dirpath]');
+    if (!row) return;
+    const path = row.dataset.dirpath;
+    if (state.waExpandedPaths.has(path)) state.waExpandedPaths.delete(path); else state.waExpandedPaths.add(path);
+    state.waCurrentDir = path;
+    waRender();
+  });
+
+  document.getElementById('waDirSize').addEventListener('click', (e) => {
+    if (e.target.closest('#waDirSizeUp')) {
+      e.preventDefault();
+      const current = waFindNode(state.waData.tree, state.waCurrentDir);
+      state.waCurrentDir = current.path.split('/').slice(0, -1).join('/') || '/';
+      waRender();
+      return;
+    }
+    const row = e.target.closest('.wa-dirsize-row[data-dirpath]');
+    if (!row) return;
+    state.waCurrentDir = row.dataset.dirpath;
+    waRender();
+  });
+
+  document.getElementById('waTableBody').addEventListener('click', (e) => {
+    const row = e.target.closest('tr[data-dirpath]');
+    if (!row) return;
+    state.waCurrentDir = row.dataset.dirpath;
+    waRenderDirDetail();
   });
 
   document.getElementById('wiQuery').addEventListener('input', wiQueueSearch);
@@ -1171,6 +1545,75 @@ function wireWebsiteIntelligenceEvents() {
   });
 
   document.getElementById('wiPublishBtn').addEventListener('click', wiPublish);
+
+  document.getElementById('ciQuery').addEventListener('input', debounce(() => {
+    state.ciQuery = document.getElementById('ciQuery').value;
+    state.ciPage = 1;
+    ciFetch();
+  }, 300));
+  document.getElementById('ciDirectory').addEventListener('input', debounce(() => {
+    state.ciDirectory = document.getElementById('ciDirectory').value;
+    state.ciPage = 1;
+    ciFetch();
+  }, 300));
+  document.getElementById('ciStatusCode').addEventListener('change', (e) => {
+    state.ciStatusCode = e.target.value;
+    state.ciPage = 1;
+    ciFetch();
+  });
+  document.getElementById('ciIndexability').addEventListener('change', (e) => {
+    state.ciIndexability = e.target.value;
+    state.ciPage = 1;
+    ciFetch();
+  });
+  document.getElementById('ciClearBtn').addEventListener('click', () => {
+    state.ciQuery = ''; state.ciDirectory = ''; state.ciStatusCode = ''; state.ciIndexability = '';
+    document.getElementById('ciQuery').value = '';
+    document.getElementById('ciDirectory').value = '';
+    document.getElementById('ciStatusCode').value = '';
+    document.getElementById('ciIndexability').value = '';
+    state.ciPage = 1;
+    ciFetch();
+  });
+
+  document.getElementById('ciTableHead').addEventListener('click', (e) => {
+    const th = e.target.closest('th[data-sortcol]');
+    if (!th) return;
+    const col = th.dataset.sortcol;
+    if (state.ciSortBy === col) state.ciSortDir = state.ciSortDir === 'asc' ? 'desc' : 'asc';
+    else { state.ciSortBy = col; state.ciSortDir = 'asc'; }
+    ciFetch();
+  });
+
+  document.getElementById('ciPager').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-page]');
+    if (!btn || btn.disabled) return;
+    state.ciPage = Number(btn.dataset.page);
+    ciFetch();
+  });
+
+  document.getElementById('ciColumnsBtn').addEventListener('click', () => {
+    document.getElementById('ciColumnsMenu').hidden = !document.getElementById('ciColumnsMenu').hidden;
+  });
+  document.getElementById('ciColumnsMenu').addEventListener('change', (e) => {
+    const checkbox = e.target.closest('input[data-col]');
+    if (!checkbox) return;
+    if (checkbox.checked) state.ciVisibleColumns.add(checkbox.dataset.col);
+    else state.ciVisibleColumns.delete(checkbox.dataset.col);
+    ciRenderTable(state.ciData);
+  });
+  document.addEventListener('click', (e) => {
+    const picker = document.querySelector('.col-picker');
+    if (picker && !picker.contains(e.target)) document.getElementById('ciColumnsMenu').hidden = true;
+  });
+
+  document.getElementById('ciExportBtn').addEventListener('click', ciExportCsv);
+}
+
+function wiLoadCurrentPane() {
+  if (state.wiPane === 'architecture') waLoad();
+  else if (state.wiPane === 'inventory') ciLoad();
+  else { wiResetPaging(); wiRunSearch(); }
 }
 
 readStateFromUrl();
@@ -1179,4 +1622,4 @@ wireWebsiteIntelligenceEvents();
 loadAll();
 loadTrends();
 applyProductTabVisibility();
-if (state.tab === 'website-intelligence') { wiResetPaging(); wiRunSearch(); }
+if (state.tab === 'website-intelligence') wiLoadCurrentPane();

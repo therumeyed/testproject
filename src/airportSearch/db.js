@@ -46,6 +46,14 @@ async function initSchema() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       published_at TIMESTAMPTZ
     );
+    -- Technical metadata (Screaming Frog Internal All) is optional per crawl
+    -- -- a monthly upload might not include it -- so its coverage is tracked
+    -- separately from the content (pages_count/skipped_count) counts above.
+    ALTER TABLE airport_search.crawls ADD COLUMN IF NOT EXISTS metadata_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE airport_search.crawls ADD COLUMN IF NOT EXISTS metadata_unmatched_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE airport_search.crawls ADD COLUMN IF NOT EXISTS content_without_metadata_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE airport_search.crawls ADD COLUMN IF NOT EXISTS metadata_crawl_date DATE;
+    ALTER TABLE airport_search.crawls ADD COLUMN IF NOT EXISTS metadata_warnings JSONB;
     -- "At most one" rather than a boolean flag -- a constant-expression
     -- partial unique index is what makes a second concurrent insert of the
     -- same status fail at the database level, not just in application code.
@@ -77,6 +85,41 @@ async function initSchema() {
       body_text TEXT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
+
+    -- One row per URL Screaming Frog's Internal All export covered for a
+    -- crawl -- a much larger, broader universe than "pages" (which only
+    -- holds URLs with verified, searchable content): every JS/JSON asset,
+    -- redirect, 404, etc. Screaming Frog crawled is here too, each tagged
+    -- with its own technical facts. Deliberately a separate table from
+    -- "pages" rather than new columns on it: metadata coverage and content
+    -- coverage are independent (a crawl can have one without the other),
+    -- and most page_metadata rows (non-HTML resources) will never have a
+    -- matching "pages" row at all. "raw" keeps the full source CSV row as
+    -- JSON so a future module can use a Screaming Frog column this one
+    -- doesn't explicitly model yet, without re-ingesting anything.
+    CREATE TABLE IF NOT EXISTS airport_search.page_metadata (
+      id SERIAL PRIMARY KEY,
+      crawl_id INTEGER REFERENCES airport_search.crawls(id) ON DELETE CASCADE,
+      url TEXT NOT NULL,
+      status_code INTEGER,
+      status TEXT,
+      indexability TEXT,
+      indexability_status TEXT,
+      title TEXT,
+      h1 TEXT,
+      meta_description TEXT,
+      canonical_url TEXT,
+      content_type TEXT,
+      word_count INTEGER,
+      crawl_depth INTEGER,
+      folder_depth INTEGER,
+      inlinks INTEGER,
+      unique_inlinks INTEGER,
+      raw JSONB,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_page_metadata_crawl_url ON airport_search.page_metadata (crawl_id, url);
+    CREATE INDEX IF NOT EXISTS idx_page_metadata_crawl_id ON airport_search.page_metadata (crawl_id);
 
     -- CREATE TABLE IF NOT EXISTS above is a no-op when "pages"/
     -- "unresolved_pages" already exist from the pre-crawl-generations flat
@@ -236,6 +279,38 @@ async function finalizeStagedCrawlCounts(crawlId, { pagesCount, skippedCount, un
   );
 }
 
+// Called only when this crawl's ZIP included internal_all.csv. Computes
+// match/unmatch coverage directly from the two tables rather than trusting
+// counts the caller accumulated while parsing -- this is the authoritative
+// check that "metadata was actually associated with this crawl's content,
+// and here's exactly what didn't line up" (per the "report unmatched URLs"
+// requirement), not just an echo of the import loop's own bookkeeping.
+async function finalizeMetadataCoverage(crawlId, { metadataCrawlDate, metadataWarnings } = {}) {
+  const metadataCount = await pool.query(`SELECT count(*)::int AS n FROM airport_search.page_metadata WHERE crawl_id = $1`, [crawlId]);
+  const unmatched = await pool.query(
+    `SELECT count(*)::int AS n FROM airport_search.page_metadata m
+     WHERE m.crawl_id = $1 AND NOT EXISTS (SELECT 1 FROM airport_search.pages p WHERE p.crawl_id = m.crawl_id AND p.url = m.url)`,
+    [crawlId]
+  );
+  const contentWithoutMetadata = await pool.query(
+    `SELECT count(*)::int AS n FROM airport_search.pages p
+     WHERE p.crawl_id = $1 AND NOT EXISTS (SELECT 1 FROM airport_search.page_metadata m WHERE m.crawl_id = p.crawl_id AND m.url = p.url)`,
+    [crawlId]
+  );
+  await pool.query(
+    `UPDATE airport_search.crawls
+     SET metadata_count = $2, metadata_unmatched_count = $3, content_without_metadata_count = $4,
+         metadata_crawl_date = $5, metadata_warnings = $6
+     WHERE id = $1`,
+    [crawlId, metadataCount.rows[0].n, unmatched.rows[0].n, contentWithoutMetadata.rows[0].n, metadataCrawlDate || null, JSON.stringify(metadataWarnings || [])]
+  );
+  return {
+    metadataCount: metadataCount.rows[0].n,
+    metadataUnmatchedCount: unmatched.rows[0].n,
+    contentWithoutMetadataCount: contentWithoutMetadata.rows[0].n
+  };
+}
+
 async function markCrawlFailed(crawlId, error) {
   await pool.query(`UPDATE airport_search.crawls SET status = 'failed', skip_reasons = $2 WHERE id = $1`, [crawlId, JSON.stringify({ error: String(error) })]);
 }
@@ -280,6 +355,28 @@ async function insertUnresolved({ crawlId, candidatePath, reason, bodyText }) {
   await pool.query(
     `INSERT INTO airport_search.unresolved_pages (crawl_id, candidate_path, reason, body_text) VALUES ($1,$2,$3,$4)`,
     [crawlId, candidatePath, reason, bodyText || null]
+  );
+}
+
+async function insertPageMetadata({
+  crawlId, url, statusCode, status, indexability, indexabilityStatus, title, h1, metaDescription,
+  canonicalUrl, contentType, wordCount, crawlDepth, folderDepth, inlinks, uniqueInlinks, raw
+}) {
+  await pool.query(
+    `INSERT INTO airport_search.page_metadata
+       (crawl_id, url, status_code, status, indexability, indexability_status, title, h1, meta_description,
+        canonical_url, content_type, word_count, crawl_depth, folder_depth, inlinks, unique_inlinks, raw)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+     ON CONFLICT (crawl_id, url) DO UPDATE SET
+       status_code = EXCLUDED.status_code, status = EXCLUDED.status, indexability = EXCLUDED.indexability,
+       indexability_status = EXCLUDED.indexability_status, title = EXCLUDED.title, h1 = EXCLUDED.h1,
+       meta_description = EXCLUDED.meta_description, canonical_url = EXCLUDED.canonical_url,
+       content_type = EXCLUDED.content_type, word_count = EXCLUDED.word_count, crawl_depth = EXCLUDED.crawl_depth,
+       folder_depth = EXCLUDED.folder_depth, inlinks = EXCLUDED.inlinks, unique_inlinks = EXCLUDED.unique_inlinks,
+       raw = EXCLUDED.raw`,
+    [crawlId, url, statusCode, status || null, indexability || null, indexabilityStatus || null, title || null,
+      h1 || null, metaDescription || null, canonicalUrl || null, contentType || null, wordCount, crawlDepth,
+      folderDepth, inlinks, uniqueInlinks, raw ? JSON.stringify(raw) : null]
   );
 }
 
@@ -349,6 +446,42 @@ async function search(q, { limit = 20 } = {}) {
   return { hasPublishedCrawl: true, crawlDate: published.crawl_date, totalCount, results };
 }
 
+// The full URL universe for a crawl -- Website Architecture and Content
+// Inventory both read this, not "pages" alone, since page_metadata (when
+// present) covers everything Screaming Frog crawled (JS/JSON assets,
+// redirects, 404s, ...), a much broader set than the URLs with verified,
+// searchable content. Each side is pre-filtered to this crawl_id before the
+// FULL OUTER JOIN so an unmatched row never leaks in from a different
+// crawl generation. hasContent/hasMetadata tell the caller which side(s)
+// actually had a row, so "missing metadata" can be shown as genuinely
+// unavailable rather than merged away or guessed at.
+async function getCrawlUrlUniverse(crawlId) {
+  const res = await pool.query(
+    `SELECT
+       COALESCE(m.url, p.url) AS url,
+       COALESCE(m.canonical_url, p.canonical_url) AS "canonicalUrl",
+       COALESCE(m.title, p.title) AS title,
+       m.h1,
+       m.meta_description AS "metaDescription",
+       m.status_code AS "statusCode",
+       m.status,
+       m.indexability,
+       m.indexability_status AS "indexabilityStatus",
+       m.content_type AS "contentType",
+       m.word_count AS "wordCount",
+       m.crawl_depth AS "crawlDepth",
+       m.folder_depth AS "sfFolderDepth",
+       m.inlinks,
+       m.unique_inlinks AS "uniqueInlinks",
+       (p.url IS NOT NULL) AS "hasContent",
+       (m.url IS NOT NULL) AS "hasMetadata"
+     FROM (SELECT * FROM airport_search.page_metadata WHERE crawl_id = $1) m
+     FULL OUTER JOIN (SELECT * FROM airport_search.pages WHERE crawl_id = $1) p ON p.url = m.url`,
+    [crawlId]
+  );
+  return res.rows;
+}
+
 // Introspection-based (not hardcoded to a specific table shape), so this
 // keeps working as a generic full-data backup across future schema changes
 // in this file -- every table in the airport_search schema, every row,
@@ -376,10 +509,13 @@ module.exports = {
   listCrawls,
   stageCrawl,
   finalizeStagedCrawlCounts,
+  finalizeMetadataCoverage,
   markCrawlFailed,
   publishCrawl,
   insertPage,
   insertUnresolved,
+  insertPageMetadata,
+  getCrawlUrlUniverse,
   search,
   exportAllTables
 };

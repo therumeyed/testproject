@@ -192,6 +192,7 @@ A valid ZIP contains, at its top level:
   - `candidate_path` (required) — whatever identifies this content (e.g. the original crawl filename)
   - `reason` (required) — why it isn't a verified `pages.csv` row (e.g. "filename hash suffix could not be reconstructed")
   - `body_text` (optional) — the content itself, kept for manual review
+- **`internal_all.csv`** (optional) — Screaming Frog's own "Internal All" export, included **verbatim**, no column renaming needed. Powers Website Architecture and Content Inventory (§6a) with technical metadata (status code, indexability, word count, crawl depth, inlinks, ...) for every URL Screaming Frog crawled — a much broader set than `pages.csv` alone, which only covers URLs with verified, searchable content. Declare it in `manifest.json`'s `files.internal_all_csv` (must be exactly `"internal_all.csv"`), with an optional `files.internal_all_count` row-count cross-check, same as the other two files. Only the `Address` column is strictly required; any other column Screaming Frog's export happens not to include that crawl just means that field is unavailable for every row, not a rejected upload.
 
 Rows in `unresolved.csv` are stored but **never appear in search results** — they're excluded until someone confirms the URL and moves them into a future `pages.csv`.
 
@@ -209,14 +210,37 @@ No auth required. `q` is parsed as a natural search-box query — plain words (c
 
 `limit` (default 20, max 10000) caps how many of the matching (post-grouping) pages come back; `totalCount` in the response is always the true number of matches, regardless of `limit` — that's what lets the UI show "Showing 20 of 143 matching pages" and offer a "Load More Results" button (which just re-requests with a bigger `limit`) and an "Export Search Results" button (which requests `limit=totalCount` to get everything in one call, not just what's on screen).
 
+### 6a. Website Architecture and Content Inventory
+
+Two more sub-tabs alongside Content Search, under the same **Website Intelligence** top-level tab, reading the same published crawl:
+
+**Website Architecture** — a directory hierarchy built purely from the published crawl's URL *paths* (`src/airportSearch/siteArchitecture.js`, unit-tested independently of any database). Tree / Directory Size / Table views, directory search and filtering, drill-down to a directory's own URL list, and a per-directory CSV export (or "Export All URLs" for everything). Stats shown: total crawled URLs, unique canonical page groups, directory count, and max **folder depth** — deliberately never conflated with a page's own **crawl depth** (Screaming Frog's link-distance-from-start figure, shown per-page instead): different numbers, different meanings, kept visually and semantically separate throughout. Nothing here infers an internal-linking relationship — URL path nesting is just URL nesting, not a link graph.
+
+**Content Inventory** — a searchable, sortable, paginated table of every URL in the crawl, with whatever technical metadata is available: title, H1, meta description, directory, HTTP status code, indexability (+ status), canonical URL, word count, crawl depth, internal inlinks, content type, crawl date. Filterable by directory, status code, and indexability; configurable visible columns; "Export CSV (all filtered)" exports every matching row, not just the current page. A field with no data (no `internal_all.csv` ingested that crawl, or Screaming Frog didn't export that column) renders as *Not available* — never blank, never guessed.
+
+Both read `db.getCrawlUrlUniverse(crawlId)` — a `FULL OUTER JOIN` of `pages` (content search's table) and the new `page_metadata` table (below), each pre-filtered to one crawl generation before joining, so a URL present in only one of the two still shows up with the other side's fields genuinely null.
+
+#### The `page_metadata` table and coverage reporting
+
+`airport_search.page_metadata` is a new table, not new columns on `pages` — metadata coverage is independent of content coverage (a crawl can have one without the other), and most `page_metadata` rows (JS/JSON assets, redirects, 404s — everything Screaming Frog crawled that isn't a searchable page) will never have a matching `pages` row at all. Each row also keeps the full original CSV row as a `raw` JSONB column, so a future module can use a Screaming Frog column this one doesn't explicitly model yet without re-ingesting anything.
+
+Staging a crawl with `internal_all.csv` included reports:
+- `metadataIngested` — rows read from `internal_all.csv`
+- `metadataMatched` / `metadataUnmatched` — how many of those rows do / don't have a matching `pages` row for the same URL (unmatched is expected and large — most of Screaming Frog's crawl isn't searchable content)
+- `contentWithoutMetadata` — `pages` rows with **no** matching metadata row; this is the one worth checking, since it means a real content page has no technical data behind it
+- `metadataCrawlDateWarning` — set if `internal_all.csv`'s own `Crawl Timestamp` column disagrees with `manifest.json`'s `crawl_date`, so a stale or mismatched file never gets silently treated as same-crawl data
+
+Crawl generations, staging, and publishing work exactly as described above — `internal_all.csv` is just one more optional file in the same ZIP, validated and staged alongside `pages.csv`/`unresolved.csv`, carried forward by the same supersede-not-delete retention when a newer crawl is published.
+
 ### Instructions for whoever prepares each month's file
 
 1. Run the site crawl (e.g. Screaming Frog) for melbourneairport.com.au and export its data, however you normally do that. Use the rendered (post-JavaScript) export for `body_text` where your tool produces both an original and a rendered version.
 2. For every crawled HTML page whose URL you're confident about, add one row to `pages.csv` with its `url`, `canonical_url` (from the page's `<link rel="canonical">`, if present), `title`, `headings`, and `body_text`.
 3. For any page file whose URL you *can't* confidently confirm (e.g. a filename that's been truncated or hashed and no longer clearly maps to one page), do **not** guess — put it in `unresolved.csv` instead with a short `reason`, and leave it out of `pages.csv`.
-4. Write `manifest.json` with `site: "melbourneairport.com.au"`, `crawl_date` set to the date of this crawl, and a `files` object naming `pages.csv` (and `unresolved.csv` if used) — include `pages_count`/`unresolved_count` if convenient, as a free integrity check.
-5. Zip `manifest.json`, `pages.csv`, and `unresolved.csv` (if used) together at the top level of the ZIP — no enclosing folder.
-6. Hand the finished ZIP to whoever has the `ADMIN_TOKEN` to upload via the **Website Intelligence → Admin: Upload Crawl** page: upload, read the validation summary, publish.
+4. Include Screaming Frog's own `internal_all.csv` export from the same crawl, unmodified, if you want Website Architecture/Content Inventory populated with technical metadata this month.
+5. Write `manifest.json` with `site: "melbourneairport.com.au"`, `crawl_date` set to the date of this crawl, and a `files` object naming `pages.csv` (and `unresolved.csv`/`internal_all.csv` if used) — include the `*_count` fields if convenient, as a free integrity check.
+6. Zip `manifest.json`, `pages.csv`, `unresolved.csv`, and `internal_all.csv` (whichever you're including) together at the top level of the ZIP — no enclosing folder.
+7. Hand the finished ZIP to whoever has the `ADMIN_TOKEN` to upload via the **Website Intelligence → Admin: Upload Crawl** page: upload, read the validation summary, publish.
 
 If the upload is rejected outright, the error message says exactly what file-level thing is wrong (missing column, bad site, bad date format, a count mismatch) and nothing was staged — fix that one thing and re-upload the whole ZIP. If it's staged successfully, the summary's skipped-row count/reasons are worth a look before publishing, but don't block it.
 
@@ -241,6 +265,8 @@ That conversion has already been done for the 27 Nov 2026 crawl (1,918 pages, 32
 If `airport_search.pages` already has data from before crawl generations existed (a flat table, upserted by URL, no `crawl_id`), `initSchema()` detects that old shape and migrates it in one transaction: it creates a single `published` crawl row (dated from the most recent prior upload) and attributes every existing page/unresolved row to it, then drops the now-redundant old columns. Nothing is deleted — every row that was searchable before stays searchable, just reorganized under a crawl generation. This was tested against a local Postgres instance seeded with the old flat shape before being written; see `test/airportSearchDb.test.js`'s `migrateLegacyFlatSchema` test.
 
 This migration runs automatically on deploy — it is **not** a separate step to approve beyond approving the deploy itself.
+
+**V2 (Website Architecture / Content Inventory) migration:** purely additive — a new `airport_search.page_metadata` table and five new nullable/defaulted columns on `airport_search.crawls` (`metadata_count`, `metadata_unmatched_count`, `content_without_metadata_count`, `metadata_crawl_date`, `metadata_warnings`). No existing table is altered destructively and nothing is dropped. Rehearsed against a local restore of the real production backup (1,918 pages / 327 unresolved) with production's *current* schema shape (crawl generations, no `page_metadata` yet) as the starting point: the upgrade added the new table/columns, left every existing row untouched, and content search kept working immediately afterward — see the `metadata coverage` tests in `test/airportSearchDb.test.js`. **Rollback:** since nothing existing is altered or dropped, a plain code revert is safe at any point, before or after this deploys — unlike the crawl-generations migration, there's no one-way schema transformation here to roll back from.
 
 ## 8. Extending later
 - Issue-category tagging (signage, pricing, shuttle, staff, accessibility) could be added to the same classification pass with one more field in the prompt — `raw_data` JSONB is kept on every row either way, so nothing needs re-pulling to add this.

@@ -1,5 +1,6 @@
 require('dotenv').config();
 const express = require('express');
+const compression = require('compression');
 const path = require('path');
 const {
   pool, initSchemaWithRetry, setManualCategory, getUnclassifiedMentions, getMentionsNeedingCategoryBackfill,
@@ -15,8 +16,16 @@ const { KEYWORD_GROUP, RELATED_QUERY_SEEDS, SERIES, fetchDailyData, fetchWeeklyD
 const { computeSeriesStats, computeYoY } = require('./trendsCalculations');
 const airportSearchDb = require('./airportSearch/db');
 const { stageUpload } = require('./airportSearch/ingest');
+const { buildDirectoryTree, serializeTree, flattenDirectories, collectPagesUnderDirectory } = require('./airportSearch/siteArchitecture');
+const { queryInventory, paginate, COLUMNS: INVENTORY_COLUMNS } = require('./airportSearch/contentInventory');
 
 const app = express();
+// The Website Architecture tree (src/airportSearch/siteArchitecture.js) can
+// run to a few MB of JSON for a large crawl -- compresses well (plain text/
+// repeated keys), so this keeps that page responsive without needing to
+// redesign the payload. Harmless for every other route here, which are all
+// far smaller.
+app.use(compression());
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
 function requireAdmin(req, res, next) {
@@ -129,6 +138,105 @@ app.post('/admin/airport-search/crawls/:id/publish', requireAdmin, async (req, r
   const published = await airportSearchDb.publishCrawl(id);
   if (!published) return res.status(409).json({ ok: false, error: 'no staged crawl with that id is awaiting publish' });
   res.json({ ok: true, crawlId: id });
+});
+
+// Shared by Website Architecture and Content Inventory below -- both read
+// the same full URL universe (content + technical metadata merged) for
+// whichever crawl is currently published; neither ever looks at a staged
+// or superseded one.
+async function getPublishedCrawlUniverse() {
+  const crawl = await airportSearchDb.getPublishedCrawl();
+  if (!crawl) return null;
+  const universe = await airportSearchDb.getCrawlUrlUniverse(crawl.id);
+  return { crawl, universe };
+}
+
+// Directory hierarchy derived from the published crawl's URL paths (see
+// src/airportSearch/siteArchitecture.js for what "folder depth" vs. "crawl
+// depth" means here, and why nothing in this tree is an inferred internal
+// link). `directories` is the same tree flattened to directory nodes only,
+// for the directory-size/table views and directory search/filtering.
+app.get('/api/airport-search/architecture', async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const found = await getPublishedCrawlUniverse();
+  if (!found) return res.json({ ok: true, hasPublishedCrawl: false });
+  const { crawl, universe } = found;
+  const { root, unparseable } = buildDirectoryTree(universe);
+  const { stats, tree } = serializeTree(root, unparseable);
+  const directories = flattenDirectories(tree).map(({ children, ...d }) => d); // drop nested children, keep per-dir stats
+  res.json({ ok: true, hasPublishedCrawl: true, crawlDate: crawl.crawl_date, stats, tree, directories });
+});
+
+// CSV of every URL within a selected directory (and its descendants) --
+// `dir` defaults to the root, i.e. every crawled URL.
+app.get('/api/airport-search/architecture/export', async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const found = await getPublishedCrawlUniverse();
+  if (!found) return res.status(400).json({ error: 'no published crawl to export from' });
+  const dir = req.query.dir || '/';
+  const { root, unparseable } = buildDirectoryTree(found.universe);
+  const { tree } = serializeTree(root, unparseable);
+  const pages = collectPagesUnderDirectory(tree, dir);
+  if (pages === null) return res.status(404).json({ error: `directory not found: ${dir}` });
+  const cols = ['url', 'canonicalUrl', 'title', 'statusCode', 'indexability', 'hasContent', 'hasMetadata'];
+  const csvEscape = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [cols.join(',')].concat(pages.map((p) => cols.map((c) => csvEscape(p[c])).join(',')));
+  res.set('Content-Type', 'text/csv').set('Content-Disposition', `attachment; filename="website-architecture${dir.replace(/\//g, '-')}.csv"`);
+  res.send(lines.join('\n'));
+});
+
+// Searchable/sortable/filterable table over the same URL universe as
+// Website Architecture -- see src/airportSearch/contentInventory.js for the
+// exact column set and "missing metadata stays null, never estimated" rule.
+app.get('/api/airport-search/inventory', async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const found = await getPublishedCrawlUniverse();
+  if (!found) return res.json({ ok: true, hasPublishedCrawl: false, totalCount: 0, results: [] });
+  const { crawl, universe } = found;
+  const filters = {
+    q: (req.query.q || '').trim(),
+    directory: req.query.directory || '',
+    statusCode: req.query.statusCode || '',
+    indexability: req.query.indexability || '',
+    sortBy: req.query.sortBy || 'url',
+    sortDir: req.query.sortDir === 'desc' ? 'desc' : 'asc'
+  };
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const pageSize = Math.min(Math.max(Number(req.query.pageSize) || 50, 1), 500);
+  const filtered = queryInventory(universe, crawl.crawl_date, filters);
+  const results = paginate(filtered, page, pageSize);
+  // Scoped to the whole universe, not the current filter, so the status-
+  // code/indexability dropdowns always offer every real option regardless
+  // of what's currently selected.
+  const statusCodes = [...new Set(universe.map((r) => r.statusCode).filter((v) => v != null))].sort((a, b) => a - b);
+  const indexabilityValues = [...new Set(universe.map((r) => r.indexability).filter(Boolean))].sort();
+  res.json({
+    ok: true, hasPublishedCrawl: true, crawlDate: crawl.crawl_date, columns: INVENTORY_COLUMNS,
+    totalCount: filtered.length, page, pageSize, results,
+    facets: { statusCodes, indexabilityValues }
+  });
+});
+
+// Same filters as /inventory, no pagination -- every matching row, not
+// just the current page, per "CSV export of all filtered results".
+app.get('/api/airport-search/inventory/export', async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const found = await getPublishedCrawlUniverse();
+  if (!found) return res.status(400).json({ error: 'no published crawl to export from' });
+  const { crawl, universe } = found;
+  const filters = {
+    q: (req.query.q || '').trim(),
+    directory: req.query.directory || '',
+    statusCode: req.query.statusCode || '',
+    indexability: req.query.indexability || '',
+    sortBy: req.query.sortBy || 'url',
+    sortDir: req.query.sortDir === 'desc' ? 'desc' : 'asc'
+  };
+  const filtered = queryInventory(universe, crawl.crawl_date, filters);
+  const csvEscape = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [INVENTORY_COLUMNS.join(',')].concat(filtered.map((row) => INVENTORY_COLUMNS.map((c) => csvEscape(row[c])).join(',')));
+  res.set('Content-Type', 'text/csv').set('Content-Disposition', 'attachment; filename="melbourne-airport-content-inventory.csv"');
+  res.send(lines.join('\n'));
 });
 
 app.get('/api/mentions', async (req, res) => {

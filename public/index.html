@@ -152,6 +152,12 @@
 
   .wi-shell{min-height:calc(100vh - 54px);background:var(--bg)}
   .wi-content{max-width:860px;margin:0 auto;padding:40px 24px 60px}
+  .wi-content.wi-wide{max-width:1240px}
+  .wi-subnav{background:#fff;border-bottom:1px solid var(--line)}
+  .wi-subnav-inner{max-width:1240px;margin:0 auto;padding:0 24px;display:flex;gap:4px;flex-wrap:wrap}
+  .wi-subtab{border:0;background:transparent;padding:15px 16px 13px;font-weight:650;font-size:13.5px;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent}
+  .wi-subtab.active{color:var(--navy);border-bottom-color:var(--blue)}
+  .wi-subtab:hover:not(.active){color:var(--ink)}
   .wi-header{text-align:center;margin-bottom:26px}
   .wi-header h1{font-size:24px;margin:0 0 6px}
   .wi-header p{margin:0;color:var(--muted);font-size:13.5px}
@@ -203,7 +209,27 @@
   .skip-reasons{margin-top:10px;max-height:160px;overflow:auto;font-size:11.5px;color:var(--muted);background:#f8fafc;border-radius:8px;padding:10px 12px}
   .skip-reasons div{padding:2px 0}
 
-  @media(max-width:1100px){.shell{grid-template-columns:72px 1fr}.brand span,.client,.nav a span,.sync span{display:none}.nav a{text-align:center}.filters{grid-template-columns:repeat(3,1fr)}.kpis{grid-template-columns:repeat(3,1fr)}.grid{grid-template-columns:1fr}}
+  .wa-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
+  .wa-toolbar{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap}
+  .wa-searchbar{display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap}
+  .wa-searchbar input{flex:1;min-width:200px;height:38px;border:1px solid var(--line);border-radius:8px;padding:0 11px}
+  .wa-tree-row{display:flex;align-items:center;gap:8px;padding:7px 4px;border-radius:6px;cursor:pointer;font-size:13px}
+  .wa-tree-row:hover{background:#f8fafc}
+  .wa-tree-row .wa-caret{width:14px;text-align:center;color:var(--muted);flex-shrink:0;font-size:10px}
+  .wa-tree-row .wa-name{font-weight:650;color:var(--ink)}
+  .wa-tree-row .wa-page-name{font-weight:400;color:var(--blue);cursor:pointer}
+  .wa-tree-row .wa-counts{margin-left:auto;color:var(--muted);font-size:11.5px;white-space:nowrap;display:flex;gap:10px}
+  .wa-tree-children{margin-left:19px;border-left:1px solid var(--line);padding-left:5px}
+  .wa-dirsize-row{display:grid;grid-template-columns:minmax(120px,1fr) 60px 2fr auto;gap:10px;align-items:center;padding:7px 4px;font-size:12.5px}
+  .wa-dirsize-bar{height:8px;border-radius:999px;background:#edf1f6;overflow:hidden}
+  .wa-dirsize-bar i{display:block;height:100%;background:var(--blue);border-radius:inherit}
+  .col-picker{position:relative}
+  .col-picker-menu{position:absolute;right:0;top:42px;background:#fff;border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(18,39,75,.12);padding:10px;z-index:20;min-width:210px;max-height:300px;overflow:auto}
+  .col-picker-menu label{display:flex;align-items:center;gap:8px;padding:5px 4px;font-size:12.5px;cursor:pointer}
+  .wi-filters{display:grid;grid-template-columns:1.4fr repeat(3,minmax(130px,.8fr)) auto;gap:10px;margin-bottom:14px}
+  .wi-filters .control{width:100%;height:38px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:0 10px;color:var(--ink)}
+  .unavailable{color:#a6adba;font-style:italic}
+  @media(max-width:1100px){.shell{grid-template-columns:72px 1fr}.brand span,.client,.nav a span,.sync span{display:none}.nav a{text-align:center}.filters{grid-template-columns:repeat(3,1fr)}.kpis{grid-template-columns:repeat(3,1fr)}.grid{grid-template-columns:1fr}.wa-stats{grid-template-columns:repeat(2,1fr)}.wi-filters{grid-template-columns:1fr 1fr}}
   @media(max-width:720px){.producttabs .productbrand small{display:none}}
   @media(max-width:720px){
     .shell{display:block}.sidebar{display:none}.topbar{padding:12px 16px}.content{padding:14px 14px 30px}
@@ -392,7 +418,15 @@
 <div class="wi-shell" id="wiTab" hidden>
   <section id="wiSearchView" style="position:relative">
     <a class="wi-adminlink" href="#" id="wiAdminLink">Admin: Upload Crawl</a>
-    <div class="wi-content">
+    <nav class="wi-subnav" aria-label="Website Intelligence section">
+      <div class="wi-subnav-inner" id="wiSubnav">
+        <button class="wi-subtab" data-wipane="search" type="button">Content Search</button>
+        <button class="wi-subtab" data-wipane="architecture" type="button">Website Architecture</button>
+        <button class="wi-subtab" data-wipane="inventory" type="button">Content Inventory</button>
+      </div>
+    </nav>
+
+    <div class="wi-content" id="wiPaneSearch">
       <div class="wi-header">
         <h1>Website Intelligence</h1>
         <p>Search the crawled Melbourne Airport website -- page titles, headings and page text</p>
@@ -412,6 +446,107 @@
       </div>
       <div class="empty" id="wiEmptyNoMatches" hidden>No pages match "<span id="wiEmptyQuery"></span>". Try a different word or phrase, or drop the quotes to match any of the words.</div>
       <div class="empty" id="wiEmptyNoCrawl" hidden>No website crawl has been published yet. Once one is uploaded and published from Admin &rarr; Upload Crawl, it'll be searchable here.</div>
+    </div>
+
+    <div class="wi-content wi-wide" id="wiPaneArchitecture" hidden>
+      <div class="wi-header" style="text-align:left;margin-bottom:18px;">
+        <h1 style="font-size:20px;">Website Architecture</h1>
+        <p>URL hierarchy of the published crawl -- folders are derived purely from URL paths, not from actual internal links</p>
+      </div>
+      <div class="empty" id="waEmptyNoCrawl" hidden>No website crawl has been published yet.</div>
+      <div id="waBody" hidden>
+        <section class="wa-stats" aria-label="Architecture stats">
+          <article class="card kpi"><div class="label">Total crawled URLs</div><div class="value" id="waTotalUrls">–</div></article>
+          <article class="card kpi"><div class="label">Unique canonical page groups</div><div class="value" id="waUniqueGroups">–</div></article>
+          <article class="card kpi"><div class="label">Directories</div><div class="value" id="waDirCount">–</div></article>
+          <article class="card kpi"><div class="label">Max folder depth</div><div class="value" id="waMaxDepth">–</div></article>
+        </section>
+
+        <div class="wa-toolbar">
+          <div class="seg" role="group" aria-label="Architecture view">
+            <button class="on" data-waview="tree" type="button">Tree</button>
+            <button data-waview="dirsize" type="button">Directory Size</button>
+            <button data-waview="table" type="button">Table</button>
+          </div>
+          <button class="btn" id="waExportRootBtn" type="button">Export All URLs</button>
+        </div>
+        <div class="wa-searchbar">
+          <input id="waDirFilter" type="text" placeholder="Filter directories by name or path..." autocomplete="off" />
+        </div>
+
+        <div class="card" id="waTreeView" style="padding:12px 14px;">
+          <div id="waTree"></div>
+        </div>
+        <div class="card" id="waDirSizeView" hidden style="padding:12px 14px;">
+          <div id="waDirSize"></div>
+        </div>
+        <div class="card" id="waTableView" hidden style="padding:0;">
+          <div class="tablewrap">
+            <table>
+              <thead><tr><th>Directory</th><th>Depth</th><th>URLs</th><th>Unique pages</th><th></th></tr></thead>
+              <tbody id="waTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="waDirDetail" hidden style="margin-top:16px;">
+          <div class="panelhead">
+            <div><h2 id="waDirDetailTitle" style="font-size:14.5px;margin:0;"></h2><p id="waDirDetailSub"></p></div>
+            <button class="btn" id="waDirExportBtn" type="button">Export URLs in This Directory</button>
+          </div>
+          <div class="tablewrap">
+            <table>
+              <thead><tr><th>URL</th><th>Title</th><th>Status</th><th>Indexability</th></tr></thead>
+              <tbody id="waDirDetailRows"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="wi-content wi-wide" id="wiPaneInventory" hidden>
+      <div class="wi-header" style="text-align:left;margin-bottom:18px;">
+        <h1 style="font-size:20px;">Content Inventory</h1>
+        <p>Every URL in the published crawl, with its technical metadata where available</p>
+      </div>
+      <div class="empty" id="ciEmptyNoCrawl" hidden>No website crawl has been published yet.</div>
+      <div id="ciBody" hidden>
+        <section class="wi-filters" aria-label="Content Inventory filters">
+          <div class="field search"><label for="ciQuery">Search</label><input class="control" id="ciQuery" placeholder="URL, title, H1 or meta description" /></div>
+          <div class="field"><label for="ciDirectory">Directory</label><input class="control" id="ciDirectory" placeholder="/parking-product" /></div>
+          <div class="field"><label for="ciStatusCode">Status code</label>
+            <select class="control" id="ciStatusCode"><option value="">All</option></select>
+          </div>
+          <div class="field"><label for="ciIndexability">Indexability</label>
+            <select class="control" id="ciIndexability"><option value="">All</option></select>
+          </div>
+          <button class="clear" id="ciClearBtn" type="button">Clear</button>
+        </section>
+
+        <div class="wa-toolbar">
+          <span class="wi-count" id="ciCount"></span>
+          <div style="display:flex;gap:10px;">
+            <div class="col-picker">
+              <button class="btn" id="ciColumnsBtn" type="button">Columns</button>
+              <div class="col-picker-menu" id="ciColumnsMenu" hidden></div>
+            </div>
+            <button class="btn" id="ciExportBtn" type="button">Export CSV (all filtered)</button>
+          </div>
+        </div>
+
+        <div class="card" style="padding:0;">
+          <div class="tablewrap">
+            <table id="ciTable">
+              <thead><tr id="ciTableHead"></tr></thead>
+              <tbody id="ciTableBody"></tbody>
+            </table>
+          </div>
+          <div class="footerline">
+            <span id="ciPagerSummary"></span>
+            <div class="pager" id="ciPager"></div>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 

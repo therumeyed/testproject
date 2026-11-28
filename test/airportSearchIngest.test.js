@@ -1,6 +1,9 @@
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
-const { validateManifest, validatePagesCsv, validateUnresolvedCsv, REQUIRED_PAGE_COLUMNS, EXPECTED_SITE } = require('../src/airportSearch/ingest');
+const {
+  validateManifest, validatePagesCsv, validateUnresolvedCsv, validateInternalAllCsv, mapInternalAllRow,
+  checkMetadataCrawlDate, REQUIRED_PAGE_COLUMNS, EXPECTED_SITE
+} = require('../src/airportSearch/ingest');
 
 const validFiles = { pages_csv: 'pages.csv' };
 
@@ -49,6 +52,15 @@ describe('validateManifest', () => {
     assert.throws(
       () => validateManifest(JSON.stringify({ site: EXPECTED_SITE, crawl_date: '2026-11-27', files: { pages_csv: 'pages.csv', unresolved_csv: 'leftover.csv' } })),
       /files\.unresolved_csv/
+    );
+  });
+
+  test('internal_all_csv is optional, but must be exactly "internal_all.csv" if present', () => {
+    const ok = validateManifest(JSON.stringify({ site: EXPECTED_SITE, crawl_date: '2026-11-27', files: { pages_csv: 'pages.csv', internal_all_csv: 'internal_all.csv' } }));
+    assert.equal(ok.files.internal_all_csv, 'internal_all.csv');
+    assert.throws(
+      () => validateManifest(JSON.stringify({ site: EXPECTED_SITE, crawl_date: '2026-11-27', files: { pages_csv: 'pages.csv', internal_all_csv: 'crawl_export.csv' } })),
+      /files\.internal_all_csv/
     );
   });
 });
@@ -103,6 +115,91 @@ describe('validatePagesCsv', () => {
     assert.equal(accepted.length, 1);
     assert.equal(accepted[0].title, 'Parking, tips');
     assert.ok(accepted[0].body_text.includes('Line one.\nLine two'));
+  });
+});
+
+describe('validateInternalAllCsv', () => {
+  test('accepts a Screaming Frog Internal All export, using its real column names', () => {
+    const csv = 'Address,Status Code,Indexability,Title 1,Word Count\n' +
+      'https://example.com/a,200,Indexable,Page A,500\n' +
+      'https://example.com/b.js,200,Non-Indexable,,0\n';
+    const { accepted, skipped, totalRows } = validateInternalAllCsv(csv);
+    assert.equal(totalRows, 2);
+    assert.equal(accepted.length, 2);
+    assert.equal(skipped.length, 0);
+  });
+
+  test('rejects a file missing the Address column', () => {
+    const csv = 'Status Code,Title 1\n200,Page A\n';
+    assert.throws(() => validateInternalAllCsv(csv), /Address/);
+  });
+
+  test('skips (does not reject the file for) a row with a blank Address', () => {
+    const csv = 'Address,Status Code\n,200\nhttps://example.com/a,200\n';
+    const { accepted, skipped } = validateInternalAllCsv(csv);
+    assert.equal(accepted.length, 1);
+    assert.equal(skipped.length, 1);
+  });
+
+  test('rejects an empty file', () => {
+    assert.throws(() => validateInternalAllCsv('Address,Status Code\n'), /no data rows/);
+  });
+});
+
+describe('mapInternalAllRow', () => {
+  test('maps Screaming Frog columns onto page_metadata fields', () => {
+    const row = {
+      Address: 'https://example.com/a', 'Status Code': '200', Status: 'OK', Indexability: 'Indexable',
+      'Indexability Status': '', 'Title 1': 'Page A', 'H1-1': 'Heading A', 'Meta Description 1': 'Desc A',
+      'Canonical Link Element 1': 'https://example.com/a', 'Content Type': 'text/html', 'Word Count': '500',
+      'Crawl Depth': '1', 'Folder Depth': '0', Inlinks: '10', 'Unique Inlinks': '5'
+    };
+    const mapped = mapInternalAllRow(row);
+    assert.equal(mapped.url, 'https://example.com/a');
+    assert.equal(mapped.statusCode, 200);
+    assert.equal(mapped.title, 'Page A');
+    assert.equal(mapped.h1, 'Heading A');
+    assert.equal(mapped.wordCount, 500);
+    assert.equal(mapped.crawlDepth, 1);
+    assert.equal(mapped.folderDepth, 0);
+    assert.equal(mapped.inlinks, 10);
+    assert.equal(mapped.uniqueInlinks, 5);
+    assert.deepEqual(mapped.raw, row);
+  });
+
+  test('a column Screaming Frog did not export this time maps to null, not a guess', () => {
+    const mapped = mapInternalAllRow({ Address: 'https://example.com/a' });
+    assert.equal(mapped.wordCount, null);
+    assert.equal(mapped.title, null);
+    assert.equal(mapped.inlinks, null);
+  });
+});
+
+describe('checkMetadataCrawlDate', () => {
+  test('no warning when internal_all.csv and manifest agree', () => {
+    const rows = [{ 'Crawl Timestamp': '2026-11-27 14:43:55' }];
+    const { warning } = checkMetadataCrawlDate(rows, '2026-11-27');
+    assert.equal(warning, null);
+  });
+
+  test('warns when internal_all.csv is dated differently than the manifest', () => {
+    const rows = [{ 'Crawl Timestamp': '2026-10-01 09:00:00' }];
+    const { warning, metadataCrawlDate } = checkMetadataCrawlDate(rows, '2026-11-27');
+    assert.equal(metadataCrawlDate, '2026-10-01');
+    assert.match(warning, /different crawl/);
+  });
+
+  test('warns when internal_all.csv itself mixes multiple crawl dates', () => {
+    const rows = [{ 'Crawl Timestamp': '2026-11-27 10:00:00' }, { 'Crawl Timestamp': '2026-11-28 10:00:00' }];
+    const { warning } = checkMetadataCrawlDate(rows, '2026-11-27');
+    assert.match(warning, /multiple crawl dates/);
+  });
+
+  test('no warning (and no date) when there is no Crawl Timestamp column at all', () => {
+    const rows = [{ Address: 'https://example.com/a' }];
+    const { warning, metadataCrawlDate } = checkMetadataCrawlDate(rows, '2026-11-27');
+    assert.equal(warning, null);
+    assert.equal(metadataCrawlDate, null);
   });
 });
 

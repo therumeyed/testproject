@@ -202,4 +202,45 @@ describe('airport_search crawl generations (DB-backed)', { skip }, () => {
     const crawlsAfterSecondInit = await db.listCrawls();
     assert.equal(crawlsAfterSecondInit.length, 1);
   });
+
+  test('metadata coverage: matched, unmatched, and content-without-metadata are all computed correctly', async () => {
+    const crawlId = await db.stageCrawl({ site: 'melbourneairport.com.au', crawlDate: '2026-11-27', filename: 'meta-test.zip' });
+    // a page with both content and metadata
+    await db.insertPage({ crawlId, url: 'https://example.com/a', title: 'A', headings: '', bodyText: 'content a' });
+    await db.insertPageMetadata({ crawlId, url: 'https://example.com/a', statusCode: 200, indexability: 'Indexable' });
+    // a metadata-only row (e.g. a JS asset) -- no matching content
+    await db.insertPageMetadata({ crawlId, url: 'https://example.com/app.js', statusCode: 200, contentType: 'application/javascript' });
+    // a content-only page -- no matching metadata (e.g. internal_all.csv didn't cover it)
+    await db.insertPage({ crawlId, url: 'https://example.com/b', title: 'B', headings: '', bodyText: 'content b' });
+
+    const coverage = await db.finalizeMetadataCoverage(crawlId, { metadataCrawlDate: '2026-11-27', metadataWarnings: [] });
+    assert.equal(coverage.metadataCount, 2);
+    assert.equal(coverage.metadataUnmatchedCount, 1);
+    assert.equal(coverage.contentWithoutMetadataCount, 1);
+
+    const crawl = (await db.listCrawls()).find((c) => c.id === crawlId);
+    assert.equal(crawl.metadata_count, 2);
+    assert.equal(crawl.metadata_crawl_date.toISOString().slice(0, 10), '2026-11-27');
+  });
+
+  test('getCrawlUrlUniverse merges content and metadata by URL, preferring metadata for title/canonical when both exist', async () => {
+    const crawlId = await db.stageCrawl({ site: 'melbourneairport.com.au', crawlDate: '2026-11-27', filename: 'universe-test.zip' });
+    await db.insertPage({ crawlId, url: 'https://example.com/a', canonicalUrl: 'https://example.com/content-canonical', title: 'Content Title', headings: '', bodyText: 'x' });
+    await db.insertPageMetadata({ crawlId, url: 'https://example.com/a', canonicalUrl: 'https://example.com/metadata-canonical', title: 'Metadata Title', statusCode: 200 });
+    await db.insertPageMetadata({ crawlId, url: 'https://example.com/asset.js', contentType: 'application/javascript', statusCode: 200 });
+    await db.finalizeStagedCrawlCounts(crawlId, { pagesCount: 1, skippedCount: 0, unresolvedCount: 0, skipReasons: [] });
+    await db.publishCrawl(crawlId);
+
+    const universe = await db.getCrawlUrlUniverse(crawlId);
+    assert.equal(universe.length, 2);
+    const a = universe.find((r) => r.url === 'https://example.com/a');
+    assert.equal(a.title, 'Metadata Title'); // metadata takes precedence when both exist
+    assert.equal(a.canonicalUrl, 'https://example.com/metadata-canonical');
+    assert.equal(a.hasContent, true);
+    assert.equal(a.hasMetadata, true);
+    const asset = universe.find((r) => r.url === 'https://example.com/asset.js');
+    assert.equal(asset.hasContent, false);
+    assert.equal(asset.hasMetadata, true);
+    assert.equal(asset.title, null); // no content and no metadata title -- genuinely unavailable
+  });
 });
