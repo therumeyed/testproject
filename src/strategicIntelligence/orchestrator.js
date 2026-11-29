@@ -149,8 +149,8 @@ function getClient() {
   return new Anthropic({ apiKey });
 }
 
-async function runToolCall(investigationId, seq, toolUseBlock) {
-  await siDb.appendEvent(investigationId, seq, 'tool_call', { toolName: toolUseBlock.name, payload: toolUseBlock.input });
+async function runToolCall(investigationId, seq, toolUseBlock, iteration) {
+  await siDb.appendEvent(investigationId, seq, 'tool_call', { toolName: toolUseBlock.name, payload: { iteration, input: toolUseBlock.input } });
   let resultPayload;
   let isError = false;
   try {
@@ -159,7 +159,7 @@ async function runToolCall(investigationId, seq, toolUseBlock) {
     isError = true;
     resultPayload = { error: String(err.message || err) };
   }
-  const evidenceId = await siDb.appendEvent(investigationId, seq + 1, 'tool_result', { toolName: toolUseBlock.name, payload: resultPayload });
+  const evidenceId = await siDb.appendEvent(investigationId, seq + 1, 'tool_result', { toolName: toolUseBlock.name, payload: { iteration, ...resultPayload } });
   return {
     type: 'tool_result',
     tool_use_id: toolUseBlock.id,
@@ -243,20 +243,30 @@ async function runInvestigation(investigationId) {
   const messages = [{ role: 'user', content: [{ type: 'text', text: buildUserBrief(investigation), cache_control: { type: 'ephemeral' } }] }];
 
   const deadline = startedAt + config.wallClockMs;
+  // Recorded explicitly (rather than inferred after the fact from token/
+  // duration counts) so a benchmark or operator can always say precisely
+  // why the research loop stopped when it did.
+  let loopExitReason = 'completed_all_iterations_without_natural_stop';
+  let iterationsUsed = 0;
 
   for (let iteration = 0; iteration < config.maxIterations; iteration++) {
+    iterationsUsed = iteration + 1;
     if (await siDb.isCancelRequested(investigationId)) {
       await siDb.markCancelled(investigationId);
       return { status: 'cancelled' };
     }
-    if (Date.now() > deadline) break;
+    if (Date.now() > deadline) { loopExitReason = 'wall_clock_deadline'; break; }
     // Cost cap checked between turns, not just iteration count/wall clock --
     // a single turn with an unusually large tool result could spike spend
     // disproportionately to either of those. Breaking out here still lets
     // the loop proceed straight to the final structured report using
     // whatever evidence has been gathered so far (graceful degradation,
-    // same as the wall-clock break above), rather than a hard failure.
-    if (estimateCostUsd(config.model, usage) > config.maxCostUsd) break;
+    // same as the wall-clock break above), rather than a hard failure. The
+    // threshold is 75% of the full per-depth budget, not 100% -- deliberately
+    // reserving the remainder for the mandatory final structured-report
+    // call and evidence validation that follow the loop, which are not
+    // optional and must not themselves be starved of budget.
+    if (estimateCostUsd(config.model, usage) > config.maxCostUsd * 0.75) { loopExitReason = 'cost_cap_reached'; break; }
 
     const stream = client.messages.stream({
       model: config.model,
@@ -278,7 +288,7 @@ async function runInvestigation(investigationId) {
     const textBlocks = message.content.filter((b) => b.type === 'text');
     if (textBlocks.length) {
       seq += 1;
-      await siDb.appendEvent(investigationId, seq, 'assistant_text', { payload: { text: textBlocks.map((b) => b.text).join('\n') } });
+      await siDb.appendEvent(investigationId, seq, 'assistant_text', { payload: { iteration, text: textBlocks.map((b) => b.text).join('\n') } });
     }
 
     messages.push({ role: 'assistant', content: message.content });
@@ -286,7 +296,7 @@ async function runInvestigation(investigationId) {
     if (message.stop_reason === 'pause_turn') continue; // server-tool continuation
 
     const toolUseBlocks = message.content.filter((b) => b.type === 'tool_use');
-    if (toolUseBlocks.length === 0) break; // model is done researching
+    if (toolUseBlocks.length === 0) { loopExitReason = 'natural_no_more_tools'; break; } // model is done researching
 
     const toolResults = [];
     for (const block of toolUseBlocks) {
@@ -296,10 +306,14 @@ async function runInvestigation(investigationId) {
       }
       seq += 2;
       toolCallCount += 1;
-      toolResults.push(await runToolCall(investigationId, seq - 1, block));
+      toolResults.push(await runToolCall(investigationId, seq - 1, block, iteration));
     }
     messages.push({ role: 'user', content: toolResults });
+    if (iteration === config.maxIterations - 1) loopExitReason = 'max_iterations_reached';
   }
+
+  seq += 1;
+  await siDb.appendEvent(investigationId, seq, 'status_change', { payload: { loopExitReason, toolCallCount, iterationsUsed, maxIterations: config.maxIterations } });
 
   // Final turn: no more tool calls -- ask for the structured report via
   // Structured Outputs (guaranteed schema), referencing the evidenceIds
@@ -338,7 +352,7 @@ async function runInvestigation(investigationId) {
     datasetRefs: investigation.dataset_refs || {},
     durationMs: Date.now() - startedAt
   });
-  return { status: 'completed', usage, estimatedCostUsd: finalCost };
+  return { status: 'completed', usage, estimatedCostUsd: finalCost, loopExitReason, iterationsUsed, toolCallCount };
 }
 
 module.exports = { runInvestigation, DEPTH_CONFIG, PRICE_PER_MTOK, estimateCostUsd, ReportSchema, PROMPT_VERSION };
