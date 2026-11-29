@@ -24,6 +24,8 @@ const { applyViewMode, statLabelForUniqueGroups, crawlHasMetadata } = require('.
 const searchIntelDb = require('./searchIntelligence/db');
 const { ingestWorkbook } = require('./searchIntelligence/ingestGsc');
 const searchIntelQuery = require('./searchIntelligence/query');
+const siDb = require('./strategicIntelligence/db');
+const siJobs = require('./strategicIntelligence/jobs');
 
 const app = express();
 // Render (like most PaaS) terminates TLS and proxies every request through
@@ -943,6 +945,117 @@ app.get('/api/search-intelligence/url-matching-report', requireClient, async (re
   res.json({ ok: true, ...data });
 });
 
+// ---------------------------------------------------------------------
+// Strategic Intelligence (V4) -- Topic Intelligence investigations.
+// Generating a report is an admin-only action (it spends real Anthropic
+// API budget and produces a draft a human reviews before anyone else sees
+// it); clients can only ever read PUBLISHED reports, enforced here --
+// never by trusting the frontend to hide a tab. Fixed, non-configurable
+// suggested topics are just UI convenience, not a restriction on what can
+// be investigated.
+const SUGGESTED_TOPICS = [
+  { topic: 'Parking affordability and price sensitivity', businessArea: 'Commercial / Parking' },
+  { topic: 'Passenger wayfinding and navigation', businessArea: 'Operations / Terminal Experience' },
+  { topic: 'International traveller needs and commercial opportunities', businessArea: 'Commercial / International' },
+  { topic: 'Positive customer experiences and under-promoted services', businessArea: 'Marketing / Commercial' },
+  { topic: 'Pick-up and drop-off zone changes', businessArea: 'Operations / Ground Transport' },
+  { topic: 'Duty-free and Tourist Refund Scheme visibility', businessArea: 'Commercial / Retail' }
+];
+
+app.get('/admin/strategic-intelligence/suggested-topics', requireAdmin, (req, res) => {
+  res.json({ ok: true, suggestions: SUGGESTED_TOPICS });
+});
+
+app.post('/admin/strategic-intelligence/investigations', express.json(), requireAdmin, async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  if (!process.env.ANTHROPIC_API_KEY) return res.status(400).json({ error: 'ANTHROPIC_API_KEY not set -- Strategic Intelligence cannot run' });
+  const { topic, businessArea, dataSources, reportingPeriod, depth, additionalInstructions } = req.body || {};
+  if (!topic || typeof topic !== 'string' || !topic.trim()) return res.status(400).json({ error: 'topic is required' });
+  if (!siDb.DEPTHS.includes(depth)) return res.status(400).json({ error: `depth must be one of: ${siDb.DEPTHS.join(', ')}` });
+  const sources = Array.isArray(dataSources) && dataSources.length ? dataSources : ['mentions', 'website', 'search'];
+  const investigation = await siDb.createInvestigation({
+    topic: topic.trim(), businessArea, dataSources: sources, reportingPeriod, depth, additionalInstructions, createdBy: req.authRole
+  });
+  siJobs.schedule(investigation.id);
+  res.status(201).json({ ok: true, investigation });
+});
+
+app.get('/admin/strategic-intelligence/investigations', requireAdmin, async (req, res) => {
+  const investigations = await siDb.listInvestigations({ clientVisible: false, q: req.query.q });
+  res.json({ ok: true, investigations, queue: siJobs.getQueueDepth() });
+});
+
+app.get('/admin/strategic-intelligence/investigations/:id', requireAdmin, async (req, res) => {
+  const investigation = await siDb.getInvestigation(req.params.id);
+  if (!investigation) return res.status(404).json({ error: 'not found' });
+  res.json({ ok: true, investigation });
+});
+
+app.get('/admin/strategic-intelligence/investigations/:id/events', requireAdmin, async (req, res) => {
+  const investigation = await siDb.getInvestigation(req.params.id);
+  if (!investigation) return res.status(404).json({ error: 'not found' });
+  const events = await siDb.listEvents(req.params.id);
+  res.json({ ok: true, events });
+});
+
+app.post('/admin/strategic-intelligence/investigations/:id/cancel', requireAdmin, async (req, res) => {
+  const investigation = await siDb.getInvestigation(req.params.id);
+  if (!investigation) return res.status(404).json({ error: 'not found' });
+  await siJobs.cancel(Number(req.params.id));
+  res.json({ ok: true });
+});
+
+app.post('/admin/strategic-intelligence/investigations/:id/retry', requireAdmin, async (req, res) => {
+  try {
+    const fresh = await siJobs.retry(Number(req.params.id), req.authRole);
+    res.status(201).json({ ok: true, investigation: fresh });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Human review: edits/commentary/per-finding approval are stored entirely
+// separately from the immutable ai_report column -- never overwrite it.
+app.patch('/admin/strategic-intelligence/investigations/:id/review', express.json(), requireAdmin, async (req, res) => {
+  const investigation = await siDb.getInvestigation(req.params.id);
+  if (!investigation) return res.status(404).json({ error: 'not found' });
+  const { editedReport, approvedFindingIds } = req.body || {};
+  await siDb.saveHumanEdits(req.params.id, { editedReport, editedBy: req.authRole, approvedFindingIds });
+  res.json({ ok: true });
+});
+
+app.patch('/admin/strategic-intelligence/investigations/:id/lifecycle', express.json(), requireAdmin, async (req, res) => {
+  const investigation = await siDb.getInvestigation(req.params.id);
+  if (!investigation) return res.status(404).json({ error: 'not found' });
+  const { lifecycleStatus } = req.body || {};
+  if (!siDb.LIFECYCLE_STATUSES.includes(lifecycleStatus)) return res.status(400).json({ error: `lifecycleStatus must be one of: ${siDb.LIFECYCLE_STATUSES.join(', ')}` });
+  if (lifecycleStatus === 'published' && investigation.status !== 'completed') {
+    return res.status(400).json({ error: 'only a completed investigation can be published' });
+  }
+  await siDb.setLifecycle(req.params.id, lifecycleStatus);
+  res.json({ ok: true });
+});
+
+// Client-tier: published reports only, enforced here regardless of what
+// the frontend does or doesn't show.
+app.get('/api/strategic-intelligence/investigations', requireClient, async (req, res) => {
+  const investigations = await siDb.listInvestigations({ clientVisible: true, q: req.query.q });
+  res.json({ ok: true, investigations });
+});
+
+app.get('/api/strategic-intelligence/investigations/:id', requireClient, async (req, res) => {
+  const investigation = await siDb.getInvestigation(req.params.id);
+  if (!investigation || investigation.lifecycle_status !== 'published') return res.status(404).json({ error: 'not found' });
+  res.json({
+    ok: true,
+    investigation: {
+      id: investigation.id, topic: investigation.topic, businessArea: investigation.business_area,
+      depth: investigation.depth, createdAt: investigation.created_at, publishedAt: investigation.published_at,
+      report: investigation.edited_report || investigation.ai_report
+    }
+  });
+});
+
 const port = process.env.PORT || 3000;
 
 // The airport-search schema lives in its own optional database
@@ -963,6 +1076,13 @@ function initSearchIntelligenceSchema() {
   });
 }
 
+function initStrategicIntelligenceSchema() {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return Promise.resolve();
+  return siDb.initSchema().catch((err) => {
+    console.error('Failed to init strategic_intelligence schema (feature will be unavailable):', err);
+  });
+}
+
 // Neither token being set doesn't expose anything -- authRole() returns
 // null and every requireClient/requireAdmin check 403s -- but it does mean
 // nobody, including legitimate users, can sign in at all. Surfaced loudly
@@ -974,8 +1094,9 @@ if (!process.env.CLIENT_TOKEN) console.error('WARNING: CLIENT_TOKEN is not set -
 // inactive (fails closed) and CLIENT_TOKEN sign-in keeps working exactly
 // as before. Only worth warning about, not treated as a startup failure.
 if (!process.env.CLIENT_PASSWORD || !process.env.SESSION_SECRET) console.error('NOTE: CLIENT_PASSWORD and/or SESSION_SECRET is not set -- password-based client sign-in is disabled; CLIENT_TOKEN sign-in still works.');
+if (!process.env.ANTHROPIC_API_KEY) console.error('NOTE: ANTHROPIC_API_KEY is not set -- Strategic Intelligence investigations cannot run (mention sentiment classification is also disabled). Existing dashboards are unaffected.');
 
-Promise.all([initSchemaWithRetry(), initAirportSearchSchema(), initSearchIntelligenceSchema()])
+Promise.all([initSchemaWithRetry(), initAirportSearchSchema(), initSearchIntelligenceSchema(), initStrategicIntelligenceSchema()])
   .then(() => {
     app.listen(port, () => console.log(`Dashboard listening on port ${port}`));
   })

@@ -27,9 +27,9 @@ const CLIENT_ROUTES = [
   '/api/mentions', '/api/analytics', '/api/word-cloud', '/api/trends',
   '/api/airport-search/search', '/api/airport-search/architecture', '/api/airport-search/inventory',
   '/api/search-intelligence/overview', '/api/search-intelligence/keywords', '/api/search-intelligence/pages',
-  '/api/search-intelligence/url-matching-report'
+  '/api/search-intelligence/url-matching-report', '/api/strategic-intelligence/investigations'
 ];
-const ADMIN_ROUTES_GET = ['/admin/airport-search/crawls', '/admin/gsc/datasets'];
+const ADMIN_ROUTES_GET = ['/admin/airport-search/crawls', '/admin/gsc/datasets', '/admin/strategic-intelligence/investigations', '/admin/strategic-intelligence/suggested-topics'];
 
 describe('access control across every tier (DB-backed, real server)', { skip }, () => {
   let serverProcess;
@@ -182,6 +182,37 @@ describe('access control across every tier (DB-backed, real server)', { skip }, 
     const [payload, sig] = sessionToken.split('.');
     const flippedSig = sig[0] === 'a' ? `b${sig.slice(1)}` : `a${sig.slice(1)}`;
     const res = await fetch(`${BASE}/api/mentions`, { headers: { Authorization: `Bearer ${payload}.${flippedSig}` } });
+    assert.equal(res.status, 403);
+  });
+
+  test('clients only ever see published Strategic Intelligence investigations -- enforced server-side, not just hidden in the UI', async () => {
+    process.env.AIRPORT_INTEL_DATABASE_URL = TEST_AIRPORT_INTEL_DATABASE_URL;
+    const siDb = require('../src/strategicIntelligence/db');
+    await siDb.initSchema();
+    const draft = await siDb.createInvestigation({ topic: 'Draft topic, never shown to clients', dataSources: ['mentions'], depth: 'quick' });
+    const published = await siDb.createInvestigation({ topic: 'Published topic', dataSources: ['mentions'], depth: 'quick' });
+    await siDb.markCompleted(published.id, { aiReport: { executiveSummary: 'ok', keyFindings: [] }, model: 'test', promptVersion: 'test', durationMs: 1 });
+    await siDb.setLifecycle(published.id, 'published');
+
+    const clientList = await (await fetch(`${BASE}/api/strategic-intelligence/investigations`, { headers: { Authorization: `Bearer ${CLIENT_TOKEN}` } })).json();
+    assert.ok(clientList.investigations.every((i) => i.id !== draft.id), 'draft investigation must never appear in the client-tier list');
+    assert.ok(clientList.investigations.some((i) => i.id === published.id), 'published investigation should appear in the client-tier list');
+
+    const clientDraftDetail = await fetch(`${BASE}/api/strategic-intelligence/investigations/${draft.id}`, { headers: { Authorization: `Bearer ${CLIENT_TOKEN}` } });
+    assert.equal(clientDraftDetail.status, 404, 'a client must not be able to fetch a draft investigation by id either');
+
+    const clientPublishedDetail = await fetch(`${BASE}/api/strategic-intelligence/investigations/${published.id}`, { headers: { Authorization: `Bearer ${CLIENT_TOKEN}` } });
+    assert.equal(clientPublishedDetail.status, 200);
+
+    const adminList = await (await fetch(`${BASE}/admin/strategic-intelligence/investigations`, { headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } })).json();
+    assert.ok(adminList.investigations.some((i) => i.id === draft.id), 'admin should see the draft investigation too');
+  });
+
+  test('creating a Strategic Intelligence investigation requires admin, never just a client token', async () => {
+    const res = await fetch(`${BASE}/admin/strategic-intelligence/investigations`, {
+      method: 'POST', headers: { Authorization: `Bearer ${CLIENT_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topic: 'should be rejected', depth: 'quick' })
+    });
     assert.equal(res.status, 403);
   });
 

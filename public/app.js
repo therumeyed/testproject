@@ -62,7 +62,7 @@ const state = {
 function readStateFromUrl() {
   const p = new URLSearchParams(location.search);
   const tabParam = p.get('tab');
-  state.tab = (tabParam === 'website-intelligence' || tabParam === 'search-intelligence') ? tabParam : 'mentions';
+  state.tab = (tabParam === 'website-intelligence' || tabParam === 'search-intelligence' || tabParam === 'strategic-intelligence') ? tabParam : 'mentions';
   state.view = p.get('view') || 'overview';
   state.filters.q = p.get('q') || '';
   state.filters.category = p.get('category') || 'all';
@@ -169,6 +169,7 @@ function applyProductTabVisibility() {
   document.getElementById('mentionsTab').hidden = state.tab !== 'mentions';
   document.getElementById('wiTab').hidden = state.tab !== 'website-intelligence';
   document.getElementById('siTab').hidden = state.tab !== 'search-intelligence';
+  document.getElementById('strategicTab').hidden = state.tab !== 'strategic-intelligence';
   document.querySelectorAll('.ptab').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
   document.getElementById('wiSearchView').hidden = state.tab === 'website-intelligence' && state.wiAdminMode;
   document.getElementById('wiAdminView').hidden = !(state.tab === 'website-intelligence' && state.wiAdminMode);
@@ -1568,6 +1569,7 @@ function wireWebsiteIntelligenceEvents() {
       render();
       if (state.tab === 'website-intelligence') wiLoadCurrentPane();
       else if (state.tab === 'search-intelligence') siLoadCurrentPane();
+      else if (state.tab === 'strategic-intelligence') stLoadCurrentPane();
     });
   });
 
@@ -2429,12 +2431,14 @@ function startApp() {
     wireEvents();
     wireWebsiteIntelligenceEvents();
     wireSearchIntelligenceEvents();
+    wireStrategicIntelligenceEvents();
   }
   loadAll();
   loadTrends();
   applyProductTabVisibility();
   if (state.tab === 'search-intelligence') siLoadCurrentPane();
   if (state.tab === 'website-intelligence') wiLoadCurrentPane();
+  if (state.tab === 'strategic-intelligence') stLoadCurrentPane();
 }
 
 async function authSignIn() {
@@ -2494,6 +2498,260 @@ async function downloadWithAuth(url, suggestedName) {
   a.click();
   a.remove();
   URL.revokeObjectURL(objectUrl);
+}
+
+// --- Strategic Intelligence (Topic Intelligence) ------------------------
+let stPollTimer = null;
+let stOpenInvestigationId = null;
+
+function stIsAdmin() { return state.accessRole === 'admin'; }
+
+function stBasePath() { return stIsAdmin() ? '/admin/strategic-intelligence' : '/api/strategic-intelligence'; }
+
+function stLoadCurrentPane() {
+  document.getElementById('stNewInvestigationCard').hidden = !stIsAdmin();
+  document.getElementById('stDetailCard').hidden = true;
+  stOpenInvestigationId = null;
+  if (stPollTimer) { clearTimeout(stPollTimer); stPollTimer = null; }
+  if (stIsAdmin()) stLoadSuggestedTopics();
+  stLoadList();
+}
+
+async function stLoadSuggestedTopics() {
+  const res = await authFetch('/admin/strategic-intelligence/suggested-topics');
+  if (!res.ok) return;
+  const data = await res.json();
+  const wrap = document.getElementById('stSuggestedTopics');
+  wrap.innerHTML = (data.suggestions || []).map((s, i) =>
+    `<span class="chip st-chip" data-idx="${i}">${escapeHtml(s.topic)}</span>`
+  ).join('');
+  wrap.querySelectorAll('.st-chip').forEach((el, i) => {
+    el.addEventListener('click', () => {
+      document.getElementById('stTopicInput').value = data.suggestions[i].topic;
+      document.getElementById('stBusinessAreaInput').value = data.suggestions[i].businessArea || '';
+    });
+  });
+}
+
+async function stLoadList() {
+  const q = document.getElementById('stSearchInput').value.trim();
+  const url = `${stBasePath()}/investigations${q ? `?q=${encodeURIComponent(q)}` : ''}`;
+  const res = await authFetch(url);
+  if (!res.ok) return;
+  const data = await res.json();
+  const list = data.investigations || [];
+  document.getElementById('stListEmpty').hidden = list.length > 0;
+  document.getElementById('stListBody').innerHTML = list.map((inv) => `
+    <div class="st-list-row" data-id="${inv.id}">
+      <div>
+        <strong>${escapeHtml(inv.topic)}</strong>
+        <div style="color:var(--muted);font-size:12px;margin-top:2px;">${escapeHtml(inv.business_area || inv.businessArea || '')}</div>
+      </div>
+      <span class="st-depth-badge">${escapeHtml(inv.depth)}</span>
+      <span class="st-status ${inv.status}">${escapeHtml(inv.status)}</span>
+      ${inv.lifecycle_status ? `<span class="st-lifecycle ${inv.lifecycle_status}">${escapeHtml(inv.lifecycle_status)}</span>` : ''}
+    </div>
+  `).join('');
+  document.getElementById('stListBody').querySelectorAll('.st-list-row').forEach((row) => {
+    row.addEventListener('click', () => stOpenDetail(Number(row.dataset.id)));
+  });
+}
+
+async function stStartInvestigation() {
+  const errEl = document.getElementById('stStartError');
+  errEl.textContent = '';
+  const topic = document.getElementById('stTopicInput').value.trim();
+  if (!topic) { errEl.textContent = 'Topic is required.'; return; }
+  const businessArea = document.getElementById('stBusinessAreaInput').value.trim();
+  const reportingPeriodText = document.getElementById('stPeriodInput').value.trim();
+  const dataSources = Array.from(document.querySelectorAll('.stSourceCheck:checked')).map((el) => el.value);
+  const depth = document.querySelector('input[name="stDepth"]:checked').value;
+  const additionalInstructions = document.getElementById('stInstructionsInput').value.trim();
+
+  const btn = document.getElementById('stStartBtn');
+  btn.disabled = true;
+  try {
+    const res = await authFetch(`${stBasePath()}/investigations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        topic, businessArea: businessArea || null,
+        dataSources: dataSources.length ? dataSources : undefined,
+        reportingPeriod: reportingPeriodText ? { description: reportingPeriodText } : null,
+        depth, additionalInstructions: additionalInstructions || null
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) { errEl.textContent = data.error || 'Failed to start investigation.'; return; }
+    document.getElementById('stTopicInput').value = '';
+    document.getElementById('stBusinessAreaInput').value = '';
+    document.getElementById('stPeriodInput').value = '';
+    document.getElementById('stInstructionsInput').value = '';
+    stLoadList();
+    stOpenDetail(data.investigation.id);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function stConfidenceBadge(level) {
+  if (!level) return '';
+  return `<span class="st-confidence ${level}">${escapeHtml(level)}</span>`;
+}
+
+function stEvidenceNote(item) {
+  if (!item.evidenceValidation || item.evidenceValidation === 'ok' || item.evidenceValidation === 'has_evidence') return '';
+  const label = item.evidenceValidation === 'no_evidence_cited' ? 'no evidence cited -- unverified' : 'evidence reference could not be validated';
+  return ` <span class="st-evidence-bad">(${label})</span>`;
+}
+
+function stRenderFinding(f) {
+  const metrics = (f.supportingMetrics || []).map((m) => `<li>${escapeHtml(m.description)} -- <strong>${escapeHtml(m.value)}</strong> <span style="color:var(--muted);font-size:11.5px;">[${escapeHtml(m.datasetType)}${m.period ? `, ${escapeHtml(m.period)}` : ''}]</span>${stEvidenceNote(m)}</li>`).join('');
+  const mentions = (f.relevantMentions || []).map((m) => `<li>"${escapeHtml(m.quote)}" -- <em>${escapeHtml(m.source)}</em>${m.url ? ` (<a href="${escapeHtml(m.url)}" target="_blank" rel="noopener">source</a>)` : ''}${stEvidenceNote(m)}</li>`).join('');
+  const website = (f.relevantWebsiteContent || []).map((w) => `<li><a href="${escapeHtml(w.url)}" target="_blank" rel="noopener">${escapeHtml(w.url)}</a> -- ${escapeHtml(w.extract)}${stEvidenceNote(w)}</li>`).join('');
+  const verified = (f.verifiedObservations || []).map((v) => `<li>${escapeHtml(v)}</li>`).join('');
+  const hypotheses = (f.inferredHypotheses || []).map((v) => `<li>${escapeHtml(v)}</li>`).join('');
+  const counter = (f.counterEvidence || []).map((v) => `<li>${escapeHtml(v)}</li>`).join('');
+  const assumptions = (f.assumptionsRequiringValidation || []).map((v) => `<li>${escapeHtml(v)}</li>`).join('');
+  return `
+    <div class="st-finding">
+      <h4>${escapeHtml(f.title)} ${stConfidenceBadge(f.confidence)} ${f.evidenceValidation === 'no_evidence_cited' ? '<span class="st-evidence-bad">(unverified -- no evidence cited)</span>' : ''}</h4>
+      <p>${escapeHtml(f.narrative || '')}</p>
+      ${f.sampleSizeNote ? `<p style="color:var(--muted);font-size:12px;">Sample size: ${escapeHtml(f.sampleSizeNote)}</p>` : ''}
+      ${verified ? `<div class="st-sublabel">Verified observations</div><ul>${verified}</ul>` : ''}
+      ${hypotheses ? `<div class="st-sublabel">Hypotheses (not yet confirmed)</div><ul>${hypotheses}</ul>` : ''}
+      ${metrics ? `<div class="st-sublabel">Supporting evidence</div><ul>${metrics}</ul>` : ''}
+      ${mentions ? `<div class="st-sublabel">Relevant mentions</div><ul>${mentions}</ul>` : ''}
+      ${website ? `<div class="st-sublabel">Relevant website content</div><ul>${website}</ul>` : ''}
+      ${counter ? `<div class="st-sublabel">Counter-evidence / alternative explanations</div><ul>${counter}</ul>` : ''}
+      ${f.whyItMatters ? `<div class="st-sublabel">Why it matters</div><p>${escapeHtml(f.whyItMatters)}</p>` : ''}
+      ${assumptions ? `<div class="st-sublabel">Assumptions requiring validation</div><ul>${assumptions}</ul>` : ''}
+    </div>`;
+}
+
+function stRenderReport(report) {
+  if (!report) return '<p style="color:var(--muted);">No report available.</p>';
+  const findings = (report.keyFindings || []).map(stRenderFinding).join('');
+  const opportunities = (report.strategicOpportunities || []).map((o) => `
+    <div class="st-finding">
+      <h4>${escapeHtml(o.opportunity)} ${stConfidenceBadge(o.confidence)}</h4>
+      <p><strong>Recommended action:</strong> ${escapeHtml(o.recommendedAction)}</p>
+      <p><strong>Responsible department:</strong> ${escapeHtml(o.responsibleDepartment)}</p>
+      <p><strong>Success measurement:</strong> ${escapeHtml(o.successMeasurement)}</p>
+      ${(o.relatedFindingTitles || []).length ? `<p style="color:var(--muted);font-size:12px;">Related findings: ${o.relatedFindingTitles.map(escapeHtml).join(', ')}</p>` : ''}
+    </div>`).join('');
+  const ruledOut = (report.findingsInvestigatedButRuledOut || []).map((r) => `<li><strong>${escapeHtml(r.topic)}</strong> -- ${escapeHtml(r.reasonRuledOut)}${stEvidenceNote(r)}</li>`).join('');
+  const assumptions = (report.overallAssumptionsAndOutstandingValidation || []).map((a) => `<li>${escapeHtml(a)}</li>`).join('');
+
+  return `
+    <div class="st-sublabel">Executive summary</div><p>${escapeHtml(report.executiveSummary || '')}</p>
+    <div class="st-sublabel">Scope and datasets analysed</div><p>${escapeHtml(report.scopeAndDatasetsAnalysed || '')}</p>
+    <div class="st-sublabel">Reporting periods and data coverage</div><p>${escapeHtml(report.reportingPeriodsAndCoverage || '')}</p>
+    <div class="st-sublabel" style="font-size:13px;margin-top:20px;">Key findings</div>
+    ${findings || '<p style="color:var(--muted);">No findings reached the evidence bar.</p>'}
+    ${opportunities ? `<div class="st-sublabel" style="font-size:13px;margin-top:10px;">Strategic opportunities</div>${opportunities}` : ''}
+    ${ruledOut ? `<div class="st-sublabel" style="font-size:13px;margin-top:20px;">Investigated but ruled out</div><ul>${ruledOut}</ul>` : ''}
+    ${assumptions ? `<div class="st-sublabel" style="font-size:13px;margin-top:20px;">Outstanding assumptions</div><ul>${assumptions}</ul>` : ''}
+    ${report.dataLimitationsNote ? `<div class="st-sublabel" style="font-size:13px;margin-top:20px;">Data limitations</div><p>${escapeHtml(report.dataLimitationsNote)}</p>` : ''}
+  `;
+}
+
+function stRenderAdminActions(inv) {
+  const actions = document.getElementById('stDetailActions');
+  const btns = [];
+  if (['queued', 'running'].includes(inv.status)) {
+    btns.push(`<button class="btn" id="stCancelBtn">Cancel</button>`);
+  }
+  if (['failed', 'cancelled'].includes(inv.status)) {
+    btns.push(`<button class="btn" id="stRetryBtn">Retry</button>`);
+  }
+  if (inv.status === 'completed') {
+    const lc = inv.lifecycle_status;
+    if (lc === 'draft') btns.push(`<button class="btn" data-lifecycle="under_review">Submit for review</button>`);
+    if (lc === 'under_review') btns.push(`<button class="btn primary" data-lifecycle="published">Publish</button>`);
+    if (lc === 'under_review' || lc === 'draft') btns.push(`<button class="btn" data-lifecycle="draft">Back to draft</button>`);
+    if (lc === 'published') btns.push(`<button class="btn" data-lifecycle="archived">Archive</button>`);
+  }
+  actions.innerHTML = btns.join(' ');
+  const cancelBtn = document.getElementById('stCancelBtn');
+  if (cancelBtn) cancelBtn.addEventListener('click', async () => { await authFetch(`/admin/strategic-intelligence/investigations/${inv.id}/cancel`, { method: 'POST' }); stOpenDetail(inv.id); });
+  const retryBtn = document.getElementById('stRetryBtn');
+  if (retryBtn) retryBtn.addEventListener('click', async () => {
+    const res = await authFetch(`/admin/strategic-intelligence/investigations/${inv.id}/retry`, { method: 'POST' });
+    const data = await res.json();
+    if (res.ok) { stLoadList(); stOpenDetail(data.investigation.id); }
+  });
+  actions.querySelectorAll('[data-lifecycle]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await authFetch(`/admin/strategic-intelligence/investigations/${inv.id}/lifecycle`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lifecycleStatus: btn.dataset.lifecycle })
+      });
+      stOpenDetail(inv.id);
+      stLoadList();
+    });
+  });
+}
+
+async function stOpenDetail(id) {
+  stOpenInvestigationId = id;
+  if (stPollTimer) { clearTimeout(stPollTimer); stPollTimer = null; }
+  document.getElementById('stDetailCard').hidden = false;
+  document.getElementById('stDetailBody').innerHTML = '<p style="color:var(--muted);">Loading…</p>';
+  document.getElementById('stDetailActions').innerHTML = '';
+
+  const res = await authFetch(`${stBasePath()}/investigations/${id}`);
+  if (!res.ok) { document.getElementById('stDetailBody').innerHTML = '<p>Not found.</p>'; return; }
+  const data = await res.json();
+  const inv = data.investigation;
+
+  if (stIsAdmin()) {
+    stRenderAdminActions(inv);
+    const header = `
+      <h2 style="font-size:16px;margin:0 0 4px;">${escapeHtml(inv.topic)}</h2>
+      <p style="color:var(--muted);font-size:12.5px;margin:0 0 14px;">
+        <span class="st-depth-badge">${escapeHtml(inv.depth)}</span>
+        <span class="st-status ${inv.status}">${escapeHtml(inv.status)}</span>
+        <span class="st-lifecycle ${inv.lifecycle_status}">${escapeHtml(inv.lifecycle_status)}</span>
+        &nbsp;Tool calls: ${inv.tool_call_count || 0} &middot; Tokens: ${(inv.input_tokens || 0) + (inv.output_tokens || 0)} &middot; Est. cost: $${Number(inv.estimated_cost_usd || 0).toFixed(3)}
+        ${inv.model ? ` &middot; Model: ${escapeHtml(inv.model)}` : ''}
+      </p>`;
+    if (inv.status === 'failed') {
+      document.getElementById('stDetailBody').innerHTML = header + `<p style="color:var(--red);">Failed: ${escapeHtml(inv.error_message || 'unknown error')}</p>`;
+      return;
+    }
+    if (['queued', 'running'].includes(inv.status)) {
+      document.getElementById('stDetailBody').innerHTML = header + `<p style="color:var(--muted);">Research in progress -- this view refreshes automatically.</p>`;
+      stPollTimer = setTimeout(() => { if (stOpenInvestigationId === id) stOpenDetail(id); }, 4000);
+      return;
+    }
+    document.getElementById('stDetailBody').innerHTML = header + stRenderReport(inv.ai_report) +
+      `<div class="st-sublabel" style="font-size:13px;margin-top:24px;">Agency commentary / edits (admin only, kept separate from the original AI report)</div>
+       <textarea class="control" id="stReviewNotes" style="height:80px;padding:10px;resize:vertical;" placeholder="Add commentary or edits before publishing...">${inv.edited_report && inv.edited_report.commentary ? escapeHtml(inv.edited_report.commentary) : ''}</textarea>
+       <button class="btn" id="stSaveReviewBtn" style="margin-top:8px;">Save commentary</button>`;
+    document.getElementById('stSaveReviewBtn').addEventListener('click', async () => {
+      const commentary = document.getElementById('stReviewNotes').value;
+      await authFetch(`/admin/strategic-intelligence/investigations/${id}/review`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ editedReport: { commentary } })
+      });
+    });
+  } else {
+    document.getElementById('stDetailBody').innerHTML = `
+      <h2 style="font-size:16px;margin:0 0 4px;">${escapeHtml(inv.topic)}</h2>
+      <p style="color:var(--muted);font-size:12.5px;margin:0 0 14px;">Published ${inv.publishedAt ? new Date(inv.publishedAt).toLocaleDateString() : ''}</p>
+      ${stRenderReport(inv.report)}`;
+  }
+}
+
+function wireStrategicIntelligenceEvents() {
+  document.getElementById('stStartBtn').addEventListener('click', stStartInvestigation);
+  document.getElementById('stBackToListBtn').addEventListener('click', () => {
+    stOpenInvestigationId = null;
+    if (stPollTimer) { clearTimeout(stPollTimer); stPollTimer = null; }
+    document.getElementById('stDetailCard').hidden = true;
+  });
+  document.getElementById('stSearchInput').addEventListener('input', () => stLoadList());
 }
 
 readStateFromUrl();
