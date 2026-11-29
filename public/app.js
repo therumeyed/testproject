@@ -37,6 +37,7 @@ const state = {
   tab: 'mentions',
   wiAdminMode: false,
   wiPane: 'search',
+  siPane: 'overview',
   wiLimit: 20,
   wiLastQuery: '',
   wiLastTotalCount: 0,
@@ -57,7 +58,8 @@ const state = {
 
 function readStateFromUrl() {
   const p = new URLSearchParams(location.search);
-  state.tab = p.get('tab') === 'website-intelligence' ? 'website-intelligence' : 'mentions';
+  const tabParam = p.get('tab');
+  state.tab = (tabParam === 'website-intelligence' || tabParam === 'search-intelligence') ? tabParam : 'mentions';
   state.view = p.get('view') || 'overview';
   state.filters.q = p.get('q') || '';
   state.filters.category = p.get('category') || 'all';
@@ -163,14 +165,20 @@ function render() {
 function applyProductTabVisibility() {
   document.getElementById('mentionsTab').hidden = state.tab !== 'mentions';
   document.getElementById('wiTab').hidden = state.tab !== 'website-intelligence';
+  document.getElementById('siTab').hidden = state.tab !== 'search-intelligence';
   document.querySelectorAll('.ptab').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
   document.getElementById('wiSearchView').hidden = state.tab === 'website-intelligence' && state.wiAdminMode;
   document.getElementById('wiAdminView').hidden = !(state.tab === 'website-intelligence' && state.wiAdminMode);
 
-  document.querySelectorAll('.wi-subtab').forEach((b) => b.classList.toggle('active', b.dataset.wipane === state.wiPane));
+  document.querySelectorAll('.wi-subtab[data-wipane]').forEach((b) => b.classList.toggle('active', b.dataset.wipane === state.wiPane));
   document.getElementById('wiPaneSearch').hidden = state.wiPane !== 'search';
   document.getElementById('wiPaneArchitecture').hidden = state.wiPane !== 'architecture';
   document.getElementById('wiPaneInventory').hidden = state.wiPane !== 'inventory';
+
+  document.querySelectorAll('.wi-subtab[data-sipane]').forEach((b) => b.classList.toggle('active', b.dataset.sipane === state.siPane));
+  document.getElementById('siPaneOverview').hidden = state.siPane !== 'overview';
+  document.getElementById('siPaneKeywords').hidden = state.siPane !== 'keywords';
+  document.getElementById('siPanePages').hidden = state.siPane !== 'pages';
 }
 
 function applyViewVisibility() {
@@ -1397,6 +1405,7 @@ async function wiCheckSignedIn() {
   signedOut.hidden = true;
   signedIn.hidden = false;
   wiLoadCrawlHistory();
+  gscLoadDatasetHistory();
 }
 
 async function wiSignIn() {
@@ -1551,6 +1560,7 @@ function wireWebsiteIntelligenceEvents() {
       state.wiAdminMode = false;
       render();
       if (state.tab === 'website-intelligence') wiLoadCurrentPane();
+      else if (state.tab === 'search-intelligence') siLoadCurrentPane();
     });
   });
 
@@ -1561,12 +1571,28 @@ function wireWebsiteIntelligenceEvents() {
     wiCheckSignedIn();
   });
 
-  document.querySelectorAll('.wi-subtab').forEach((btn) => {
+  document.getElementById('siAdminLink').addEventListener('click', (e) => {
+    e.preventDefault();
+    state.tab = 'website-intelligence';
+    state.wiAdminMode = true;
+    render();
+    wiCheckSignedIn();
+  });
+
+  document.querySelectorAll('.wi-subtab[data-wipane]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.wiPane = btn.dataset.wipane;
       state.wiAdminMode = false;
       render();
       wiLoadCurrentPane();
+    });
+  });
+
+  document.querySelectorAll('.wi-subtab[data-sipane]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.siPane = btn.dataset.sipane;
+      render();
+      siLoadCurrentPane();
     });
   });
 
@@ -1753,10 +1779,472 @@ function wiLoadCurrentPane() {
   else { wiResetPaging(); wiRunSearch(); }
 }
 
+// ---------------------------------------------------------------------
+// GSC admin upload -- lives inside the existing Website Intelligence admin
+// view (same sign-in, same wiAdminToken()), since one workbook upload
+// stages several datasets (one per report sheet) rather than one crawl.
+// ---------------------------------------------------------------------
+
+function gscDatasetTypeLabel(type) {
+  return { daily_site: 'Daily site performance', pages: 'Landing pages', queries: 'Queries', query_page: 'Query × landing page' }[type] || type;
+}
+
+async function gscUploadFile(file, confirmReplace) {
+  const token = wiAdminToken();
+  const statusEl = document.getElementById('gscUploadStatus');
+  if (!file.name.toLowerCase().endsWith('.xlsx')) {
+    statusEl.textContent = 'Please choose an .xlsx file.';
+    return;
+  }
+  statusEl.textContent = `Uploading and validating ${file.name}…`;
+  document.getElementById('gscValidationSummary').hidden = true;
+  const buf = await file.arrayBuffer();
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'X-Filename': file.name };
+  if (confirmReplace) headers['X-Confirm-Replace-Staged'] = 'true';
+  const res = await fetch('/admin/gsc/upload', { method: 'POST', headers, body: buf });
+  if (res.status === 403) { sessionStorage.removeItem('adminToken'); wiCheckSignedIn(); return; }
+  const data = await res.json();
+  if (res.status === 409 && data.error === 'existing_staged_dataset') {
+    const existing = data.existingStagedDataset;
+    const proceed = confirm(
+      `A dataset is already staged for ${gscDatasetTypeLabel(existing.datasetType)} covering ${formatCrawlDate(existing.periodStart)} to ${formatCrawlDate(existing.periodEnd)} (${existing.rowCount} rows).\n\n` +
+      'Uploading this file will permanently replace it. Continue?'
+    );
+    if (proceed) await gscUploadFile(file, true);
+    else statusEl.textContent = 'Upload cancelled -- the existing staged dataset was kept.';
+    return;
+  }
+  if (!data.ok) {
+    statusEl.textContent = `Upload rejected: ${data.error}`;
+    return;
+  }
+  statusEl.textContent = `Staged ${data.datasets.length} dataset(s) from ${file.name} -- review each one below, then publish.`;
+  gscRenderStagedDatasets(data.datasets);
+  gscLoadDatasetHistory();
+}
+
+function gscRenderStagedDatasets(datasets) {
+  const el = document.getElementById('gscValidationSummary');
+  el.hidden = false;
+  document.getElementById('gscDatasetCards').innerHTML = datasets.map((d) => {
+    const s = d.summary;
+    const rejected = (s.rejectedBlankQuery || 0) + (s.rejectedInvalidUrl || 0) + (s.rejectedMissingMetric || 0) + (s.rejectedInvalidNumeric || 0) + (s.rejectedInvalidDate || 0);
+    return `
+    <div class="card" style="padding:14px 16px;margin-bottom:12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <div>
+          <strong>${escapeHtml(gscDatasetTypeLabel(d.type))}</strong>
+          <span style="color:var(--muted);font-size:12.5px;margin-left:8px;">${formatCrawlDate(d.periodStart)} – ${formatCrawlDate(d.periodEnd)}</span>
+          <span class="status-pill ${d.confidence === 'explicit' ? 'published' : 'staged'}" style="margin-left:8px;">${d.confidence}</span>
+        </div>
+        <button class="btn primary" data-publish-dataset="${d.datasetId}" type="button">Publish</button>
+      </div>
+      <div style="font-size:12.5px;color:var(--muted);margin-top:8px;">
+        ${s.totalRows} rows — ${s.accepted} accepted, ${rejected} rejected, ${s.duplicateExactRows || 0} exact duplicates dropped, ${s.duplicateKeyDifferentMetrics || 0} same-key rows with differing metrics kept, ${s.ctrMismatch || 0} CTR rounding mismatches.
+      </div>
+      ${s.discrepancyNote ? `<div style="font-size:12px;color:var(--amber);margin-top:6px;">${escapeHtml(s.discrepancyNote)}</div>` : ''}
+    </div>`;
+  }).join('');
+}
+
+async function gscLoadDatasetHistory() {
+  const token = wiAdminToken();
+  if (!token) return;
+  const res = await fetch('/admin/gsc/datasets', { headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 403) { sessionStorage.removeItem('adminToken'); wiCheckSignedIn(); return; }
+  const data = await res.json();
+  const tbody = document.getElementById('gscDatasetHistory');
+  tbody.innerHTML = (data.datasets || []).map((d) => `<tr>
+    <td>${escapeHtml(gscDatasetTypeLabel(d.dataset_type))}</td>
+    <td>${formatCrawlDate(d.period_start)} – ${formatCrawlDate(d.period_end)}</td>
+    <td>${escapeHtml(d.period_confidence)}</td>
+    <td><span class="status-pill ${d.status}">${crawlStatusLabel(d.status)}</span></td>
+    <td>${d.row_count}</td>
+    <td>${new Date(d.uploaded_at).toLocaleString('en-AU', { timeZone: 'Australia/Melbourne', dateStyle: 'medium', timeStyle: 'short' })}</td>
+    <td>${d.status === 'staged' ? `<button class="btn" data-publish-dataset="${d.id}" type="button">Publish</button>` : ''}</td>
+  </tr>`).join('') || '<tr><td colspan="7" style="color:var(--muted);text-align:center;padding:16px;">No GSC data uploaded yet.</td></tr>';
+}
+
+async function gscPublishDataset(id) {
+  const token = wiAdminToken();
+  const res = await fetch(`/admin/gsc/datasets/${id}/publish`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 403) { sessionStorage.removeItem('adminToken'); wiCheckSignedIn(); return; }
+  const data = await res.json();
+  if (!data.ok) { alert(`Publish failed: ${data.error}`); return; }
+  gscLoadDatasetHistory();
+}
+
+// ---------------------------------------------------------------------
+// Search Intelligence -- Overview, Keyword Explorer, Landing Page Explorer.
+// All data comes from the currently published GSC dataset(s); CTR/position
+// shown are never locally averaged -- they're exactly what the API already
+// computed server-side (SUM(clicks)/SUM(impressions), impression-weighted
+// position).
+// ---------------------------------------------------------------------
+
+function siPct(ratio) { return ratio == null ? '–' : `${(ratio * 100).toFixed(2)}%`; }
+function siNum(n) { return n == null ? '–' : Number(n).toLocaleString(); }
+function siPos(n) { return n == null ? '–' : Number(n).toFixed(1); }
+
+function siLoadCurrentPane() {
+  if (state.siPane === 'keywords') siLoadKeywords();
+  else if (state.siPane === 'pages') siLoadPages();
+  else siLoadOverview();
+}
+
+let siTrendChart;
+let siChartMetric = 'clicks';
+
+async function siLoadOverview() {
+  const data = await fetch('/api/search-intelligence/overview').then((r) => r.json());
+  state.siOverview = data;
+  const noData = document.getElementById('siEmptyNoData');
+  const body = document.getElementById('siOverviewBody');
+  if (!data.hasData) { noData.hidden = false; body.hidden = true; return; }
+  noData.hidden = true;
+  body.hidden = false;
+
+  document.getElementById('siTotalClicks').textContent = siNum(data.totals.clicks);
+  document.getElementById('siTotalImpressions').textContent = siNum(data.totals.impressions);
+  document.getElementById('siCtr').textContent = siPct(data.totals.ctr);
+  document.getElementById('siAvgPosition').textContent = siPos(data.totals.avg_position);
+  document.getElementById('siPeriodNote').textContent =
+    `Reporting period: ${formatCrawlDate(data.periodStart)} – ${formatCrawlDate(data.periodEnd)} (${data.periodConfidence === 'explicit' ? 'from the daily export’s own dates' : 'inferred -- see admin upload history'}). Source: daily site performance dataset.`;
+
+  const coverageRows = [];
+  for (const [type, list] of Object.entries(data.availableDatasets || {})) {
+    for (const d of list) coverageRows.push({ type, ...d });
+  }
+  document.getElementById('siCoverageTable').innerHTML = coverageRows.map((r) => `<tr>
+    <td>${escapeHtml(gscDatasetTypeLabel(r.type))}</td>
+    <td>${formatCrawlDate(r.periodStart)} – ${formatCrawlDate(r.periodEnd)}</td>
+    <td>${escapeHtml(r.periodConfidence)}</td>
+    <td>${r.rowCount}</td>
+  </tr>`).join('') || '<tr><td colspan="4" style="color:var(--muted);text-align:center;padding:12px;">No published datasets.</td></tr>';
+  document.getElementById('siLastUpload').textContent = data.lastUploadAt
+    ? new Date(data.lastUploadAt).toLocaleString('en-AU', { timeZone: 'Australia/Melbourne', dateStyle: 'medium', timeStyle: 'short' })
+    : 'Never';
+
+  siRenderTrendChart(data.trend);
+}
+
+function siRenderTrendChart(trend) {
+  const canvas = document.getElementById('siTrendChart');
+  if (typeof Chart === 'undefined') { canvas.closest('.chart-wrap').innerHTML = '<p class="chart-unavailable">Chart could not load.</p>'; return; }
+  const labels = trend.map((r) => new Date(r.date).toLocaleDateString('en-AU', { day: 'numeric', month: 'short' }));
+  const field = { clicks: 'clicks', impressions: 'impressions', ctr: 'ctr', position: 'avg_position' }[siChartMetric];
+  const values = trend.map((r) => (siChartMetric === 'ctr' ? r[field] * 100 : r[field]));
+  if (siTrendChart) siTrendChart.destroy();
+  siTrendChart = new Chart(canvas.getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [{ label: siChartMetric, data: values, borderColor: '#1467e8', fill: false, tension: 0.25, pointRadius: 0 }] },
+    options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } }, plugins: { legend: { display: false } } }
+  });
+}
+
+function siKeywordQueryString(extra) {
+  const p = new URLSearchParams();
+  if (state.siKeywordQuery) p.set('q', state.siKeywordQuery);
+  if (state.siMinClicks) p.set('minClicks', state.siMinClicks);
+  if (state.siMinImpressions) p.set('minImpressions', state.siMinImpressions);
+  if (state.siMinCtr) p.set('minCtr', Number(state.siMinCtr) / 100);
+  if (state.siMaxPosition) p.set('maxPosition', state.siMaxPosition);
+  p.set('sortBy', state.siKeywordSortBy || 'clicks');
+  p.set('sortDir', state.siKeywordSortDir || 'desc');
+  Object.entries(extra || {}).forEach(([k, v]) => p.set(k, v));
+  return p.toString();
+}
+
+async function siLoadKeywords() {
+  state.siKeywordPage = state.siKeywordPage || 1;
+  const qs = siKeywordQueryString({ page: state.siKeywordPage, pageSize: 50 });
+  const data = await fetch(`/api/search-intelligence/keywords?${qs}`).then((r) => r.json());
+  state.siKeywordData = data;
+  siRenderKeywords();
+}
+
+const SI_KEYWORD_COLUMNS = { query: 'Search query', clicks: 'Clicks', impressions: 'Impressions', ctr: 'CTR', position: 'Avg. position', landingPageCount: 'Landing pages' };
+
+function siRenderKeywords() {
+  const data = state.siKeywordData;
+  const noData = document.getElementById('siKeywordsEmptyNoData');
+  const body = document.getElementById('siKeywordsBody');
+  if (!data || !data.hasData) { noData.hidden = false; body.hidden = true; return; }
+  noData.hidden = true;
+  body.hidden = false;
+
+  document.getElementById('siKeywordsPeriodNote').textContent =
+    `Keyword metrics: ${formatCrawlDate(data.periodStart)} – ${formatCrawlDate(data.periodEnd)} (year-to-date).` +
+    (data.queryPageDataset ? ` Landing-page relationships below are from a SHORTER, separate period: ${formatCrawlDate(data.queryPageDataset.periodStart)} – ${formatCrawlDate(data.queryPageDataset.periodEnd)} -- they do not cover the full keyword history above.` : ' No landing-page relationship data is published.');
+
+  document.getElementById('siKeywordCount').textContent = `${data.totalCount.toLocaleString()} matching keyword${data.totalCount === 1 ? '' : 's'}`;
+
+  const cols = Object.keys(SI_KEYWORD_COLUMNS);
+  document.getElementById('siKeywordTableHead').innerHTML = cols.map((c) => {
+    const sorted = state.siKeywordSortBy === c;
+    const arrow = sorted ? (state.siKeywordSortDir === 'asc' ? ' ▲' : ' ▼') : '';
+    return `<th data-sortcol="${c}" style="cursor:pointer;">${SI_KEYWORD_COLUMNS[c]}${arrow}</th>`;
+  }).join('');
+  document.getElementById('siKeywordTableBody').innerHTML = (data.results || []).map((r) => `
+    <tr data-keyword="${escapeHtml(r.query)}" style="cursor:pointer;">
+      <td>${escapeHtml(r.query)}</td>
+      <td>${siNum(r.clicks)}</td>
+      <td>${siNum(r.impressions)}</td>
+      <td>${siPct(r.ctr)}</td>
+      <td>${siPos(r.position)}</td>
+      <td>${r.landingPageCount == null ? '<span class="unavailable">Not available</span>' : r.landingPageCount}</td>
+    </tr>`).join('') || `<tr><td colspan="${cols.length}" style="text-align:center;color:var(--muted);padding:20px;">No keywords match these filters.</td></tr>`;
+
+  siRenderPager('siKeywordPagerSummary', 'siKeywordPager', data, state.siKeywordPage);
+}
+
+function siRenderPager(summaryId, pagerId, data, currentPage) {
+  const totalPages = Math.max(1, Math.ceil(data.totalCount / data.pageSize));
+  document.getElementById(summaryId).textContent = data.totalCount > 0
+    ? `Showing ${(currentPage - 1) * data.pageSize + 1}-${Math.min(currentPage * data.pageSize, data.totalCount)} of ${data.totalCount}`
+    : '';
+  const start = Math.max(1, currentPage - 2);
+  const end = Math.min(totalPages, start + 4);
+  const pageNumbers = [];
+  for (let i = start; i <= end; i++) pageNumbers.push(i);
+  document.getElementById(pagerId).innerHTML =
+    `<button type="button" data-page="${currentPage - 1}" ${currentPage <= 1 ? 'disabled' : ''} aria-label="Previous page">‹</button>` +
+    pageNumbers.map((n) => `<button type="button" class="${n === currentPage ? 'on' : ''}" data-page="${n}">${n}</button>`).join('') +
+    `<button type="button" data-page="${currentPage + 1}" ${currentPage >= totalPages ? 'disabled' : ''} aria-label="Next page">›</button>`;
+}
+
+async function siShowKeywordDetail(query) {
+  const data = await fetch(`/api/search-intelligence/keyword-pages?${new URLSearchParams({ query })}`).then((r) => r.json());
+  const panel = document.getElementById('siKeywordDetail');
+  panel.hidden = false;
+  document.getElementById('siKeywordDetailTitle').textContent = query;
+  if (!data.hasData) {
+    document.getElementById('siKeywordDetailSub').textContent = 'No landing-page relationship data is published.';
+    document.getElementById('siKeywordDetailRows').innerHTML = '';
+    return;
+  }
+  document.getElementById('siKeywordDetailSub').textContent = `Landing pages for this keyword, ${formatCrawlDate(data.periodStart)} – ${formatCrawlDate(data.periodEnd)}`;
+  document.getElementById('siKeywordDetailRows').innerHTML = (data.pages || []).map((p) => `
+    <tr>
+      <td><a href="${escapeHtml(p.page_url)}" target="_blank" rel="noopener">${escapeHtml(p.page_url)}</a></td>
+      <td>${siNum(p.clicks)}</td>
+      <td>${siNum(p.impressions)}</td>
+      <td>${siPct(p.ctr)}</td>
+      <td>${siPos(p.position)}</td>
+    </tr>`).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:14px;">No landing pages recorded for this keyword in that period.</td></tr>';
+}
+
+function siPageQueryString(extra) {
+  const p = new URLSearchParams();
+  if (state.siPageQuery) p.set('q', state.siPageQuery);
+  if (state.siPageDirectory) p.set('directory', state.siPageDirectory);
+  if (state.siPageMinClicks) p.set('minClicks', state.siPageMinClicks);
+  if (state.siPageMinImpressions) p.set('minImpressions', state.siPageMinImpressions);
+  p.set('sortBy', state.siPageSortBy || 'clicks');
+  p.set('sortDir', state.siPageSortDir || 'desc');
+  Object.entries(extra || {}).forEach(([k, v]) => p.set(k, v));
+  return p.toString();
+}
+
+async function siLoadPages() {
+  state.siPagePage = state.siPagePage || 1;
+  const qs = siPageQueryString({ page: state.siPagePage, pageSize: 50 });
+  const data = await fetch(`/api/search-intelligence/pages?${qs}`).then((r) => r.json());
+  state.siPageData = data;
+  siRenderPages();
+}
+
+const SI_PAGE_COLUMNS = { url: 'Landing page', clicks: 'Clicks', impressions: 'Impressions', ctr: 'CTR', position: 'Avg. position', queryCount: 'Queries' };
+
+function siRenderPages() {
+  const data = state.siPageData;
+  const noData = document.getElementById('siPagesEmptyNoData');
+  const body = document.getElementById('siPagesBody');
+  if (!data || !data.hasData) { noData.hidden = false; body.hidden = true; return; }
+  noData.hidden = true;
+  body.hidden = false;
+
+  document.getElementById('siPagesPeriodNote').textContent =
+    `Landing page metrics: ${formatCrawlDate(data.periodStart)} – ${formatCrawlDate(data.periodEnd)} (year-to-date).` +
+    (data.queryPageDataset ? ` Query relationships below are from a SHORTER, separate period: ${formatCrawlDate(data.queryPageDataset.periodStart)} – ${formatCrawlDate(data.queryPageDataset.periodEnd)}.` : ' No query relationship data is published.');
+
+  document.getElementById('siPageCount').textContent = `${data.totalCount.toLocaleString()} matching landing page${data.totalCount === 1 ? '' : 's'}`;
+
+  const cols = Object.keys(SI_PAGE_COLUMNS);
+  document.getElementById('siPageTableHead').innerHTML = cols.map((c) => {
+    const sorted = state.siPageSortBy === c;
+    const arrow = sorted ? (state.siPageSortDir === 'asc' ? ' ▲' : ' ▼') : '';
+    return `<th data-sortcol="${c}" style="cursor:pointer;">${SI_PAGE_COLUMNS[c]}${arrow}</th>`;
+  }).join('');
+  document.getElementById('siPageTableBody').innerHTML = (data.results || []).map((r) => {
+    const unavailable = '<span class="unavailable">Not available</span>';
+    const matchNote = r.matchStatus === 'unmatched'
+      ? '<div style="font-size:11px;color:var(--muted);">Not in current crawl</div>'
+      : (r.matchStatus === 'canonical' ? '<div style="font-size:11px;color:var(--muted);">Matched via canonical</div>' : '');
+    return `<tr data-url="${escapeHtml(r.normalized_url)}" style="cursor:pointer;">
+      <td>
+        <div style="font-weight:600;">${r.websiteTitle ? escapeHtml(r.websiteTitle) : unavailable}</div>
+        <a href="${escapeHtml(r.url)}" target="_blank" rel="noopener" style="font-size:11.5px;" onclick="event.stopPropagation()">${escapeHtml(r.url)}</a>
+        ${matchNote}
+      </td>
+      <td>${siNum(r.clicks)}</td>
+      <td>${siNum(r.impressions)}</td>
+      <td>${siPct(r.ctr)}</td>
+      <td>${siPos(r.position)}</td>
+      <td>${r.queryCount == null ? unavailable : r.queryCount}</td>
+    </tr>`;
+  }).join('') || `<tr><td colspan="${cols.length}" style="text-align:center;color:var(--muted);padding:20px;">No landing pages match these filters.</td></tr>`;
+
+  siRenderPager('siPagePagerSummary', 'siPagePager', data, state.siPagePage);
+}
+
+async function siShowPageDetail(normalizedUrl) {
+  const data = await fetch(`/api/search-intelligence/page-queries?${new URLSearchParams({ normalizedUrl })}`).then((r) => r.json());
+  const panel = document.getElementById('siPageDetail');
+  panel.hidden = false;
+  document.getElementById('siPageDetailTitle').textContent = normalizedUrl;
+  if (!data.hasData) {
+    document.getElementById('siPageDetailSub').textContent = 'No query relationship data is published.';
+    document.getElementById('siPageDetailRows').innerHTML = '';
+    return;
+  }
+  document.getElementById('siPageDetailSub').textContent = `Search queries for this page, ${formatCrawlDate(data.periodStart)} – ${formatCrawlDate(data.periodEnd)}`;
+  document.getElementById('siPageDetailRows').innerHTML = (data.queries || []).map((q) => `
+    <tr>
+      <td>${escapeHtml(q.query)}</td>
+      <td>${siNum(q.clicks)}</td>
+      <td>${siNum(q.impressions)}</td>
+      <td>${siPct(q.ctr)}</td>
+      <td>${siPos(q.position)}</td>
+    </tr>`).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:14px;">No queries recorded for this page in that period.</td></tr>';
+}
+
+function wireSearchIntelligenceEvents() {
+  document.getElementById('siMetricToggle').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-metric]');
+    if (!btn) return;
+    siChartMetric = btn.dataset.metric;
+    document.querySelectorAll('#siMetricToggle button').forEach((b) => b.classList.toggle('on', b === btn));
+    if (state.siOverview && state.siOverview.trend) siRenderTrendChart(state.siOverview.trend);
+  });
+
+  document.getElementById('siKeywordQuery').addEventListener('input', debounce(() => {
+    state.siKeywordQuery = document.getElementById('siKeywordQuery').value;
+    state.siKeywordPage = 1;
+    siLoadKeywords();
+  }, 300));
+  ['siMinClicks', 'siMinImpressions', 'siMinCtr', 'siMaxPosition'].forEach((id) => {
+    document.getElementById(id).addEventListener('input', debounce(() => {
+      state[id] = document.getElementById(id).value;
+      state.siKeywordPage = 1;
+      siLoadKeywords();
+    }, 300));
+  });
+  document.getElementById('siKeywordClearBtn').addEventListener('click', () => {
+    state.siKeywordQuery = ''; state.siMinClicks = ''; state.siMinImpressions = ''; state.siMinCtr = ''; state.siMaxPosition = '';
+    ['siKeywordQuery', 'siMinClicks', 'siMinImpressions', 'siMinCtr', 'siMaxPosition'].forEach((id) => { document.getElementById(id).value = ''; });
+    state.siKeywordPage = 1;
+    siLoadKeywords();
+  });
+  document.getElementById('siKeywordTableHead').addEventListener('click', (e) => {
+    const th = e.target.closest('th[data-sortcol]');
+    if (!th) return;
+    const col = th.dataset.sortcol;
+    if (state.siKeywordSortBy === col) state.siKeywordSortDir = state.siKeywordSortDir === 'asc' ? 'desc' : 'asc';
+    else { state.siKeywordSortBy = col; state.siKeywordSortDir = 'desc'; }
+    siLoadKeywords();
+  });
+  document.getElementById('siKeywordTableBody').addEventListener('click', (e) => {
+    const row = e.target.closest('tr[data-keyword]');
+    if (!row) return;
+    siShowKeywordDetail(row.dataset.keyword);
+  });
+  document.getElementById('siKeywordPager').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-page]');
+    if (!btn || btn.disabled) return;
+    state.siKeywordPage = Number(btn.dataset.page);
+    siLoadKeywords();
+  });
+  document.getElementById('siKeywordExportBtn').addEventListener('click', () => {
+    window.location.href = `/api/search-intelligence/keywords/export?${siKeywordQueryString()}`;
+  });
+
+  document.getElementById('siPageQuery').addEventListener('input', debounce(() => {
+    state.siPageQuery = document.getElementById('siPageQuery').value;
+    state.siPagePage = 1;
+    siLoadPages();
+  }, 300));
+  document.getElementById('siPageDirectory').addEventListener('input', debounce(() => {
+    state.siPageDirectory = document.getElementById('siPageDirectory').value;
+    state.siPagePage = 1;
+    siLoadPages();
+  }, 300));
+  ['siPageMinClicks', 'siPageMinImpressions'].forEach((id) => {
+    document.getElementById(id).addEventListener('input', debounce(() => {
+      state[id] = document.getElementById(id).value;
+      state.siPagePage = 1;
+      siLoadPages();
+    }, 300));
+  });
+  document.getElementById('siPageClearBtn').addEventListener('click', () => {
+    state.siPageQuery = ''; state.siPageDirectory = ''; state.siPageMinClicks = ''; state.siPageMinImpressions = '';
+    ['siPageQuery', 'siPageDirectory', 'siPageMinClicks', 'siPageMinImpressions'].forEach((id) => { document.getElementById(id).value = ''; });
+    state.siPagePage = 1;
+    siLoadPages();
+  });
+  document.getElementById('siPageTableHead').addEventListener('click', (e) => {
+    const th = e.target.closest('th[data-sortcol]');
+    if (!th) return;
+    const col = th.dataset.sortcol;
+    if (state.siPageSortBy === col) state.siPageSortDir = state.siPageSortDir === 'asc' ? 'desc' : 'asc';
+    else { state.siPageSortBy = col; state.siPageSortDir = 'desc'; }
+    siLoadPages();
+  });
+  document.getElementById('siPageTableBody').addEventListener('click', (e) => {
+    const row = e.target.closest('tr[data-url]');
+    if (!row) return;
+    siShowPageDetail(row.dataset.url);
+  });
+  document.getElementById('siPagePager').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-page]');
+    if (!btn || btn.disabled) return;
+    state.siPagePage = Number(btn.dataset.page);
+    siLoadPages();
+  });
+  document.getElementById('siPageExportBtn').addEventListener('click', () => {
+    window.location.href = `/api/search-intelligence/pages/export?${siPageQueryString()}`;
+  });
+
+  const gscDropzone = document.getElementById('gscDropzone');
+  const gscFileInput = document.getElementById('gscFileInput');
+  gscDropzone.addEventListener('click', () => gscFileInput.click());
+  gscFileInput.addEventListener('change', () => { if (gscFileInput.files[0]) gscUploadFile(gscFileInput.files[0]); });
+  gscDropzone.addEventListener('dragover', (e) => { e.preventDefault(); gscDropzone.classList.add('drag'); });
+  gscDropzone.addEventListener('dragleave', () => gscDropzone.classList.remove('drag'));
+  gscDropzone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    gscDropzone.classList.remove('drag');
+    const file = e.dataTransfer.files[0];
+    if (file) gscUploadFile(file);
+  });
+  document.getElementById('gscDatasetCards').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-publish-dataset]');
+    if (!btn) return;
+    gscPublishDataset(Number(btn.dataset.publishDataset));
+  });
+  document.getElementById('gscDatasetHistory').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-publish-dataset]');
+    if (!btn) return;
+    gscPublishDataset(Number(btn.dataset.publishDataset));
+  });
+}
+
 readStateFromUrl();
 wireEvents();
 wireWebsiteIntelligenceEvents();
+wireSearchIntelligenceEvents();
 loadAll();
 loadTrends();
 applyProductTabVisibility();
+if (state.tab === 'search-intelligence') siLoadCurrentPane();
 if (state.tab === 'website-intelligence') wiLoadCurrentPane();

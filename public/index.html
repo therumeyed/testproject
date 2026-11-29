@@ -265,6 +265,7 @@
   <div class="ptabs" role="tablist" aria-label="Product area">
     <button class="ptab" data-tab="mentions" type="button" role="tab">Mentions &amp; Sentiment</button>
     <button class="ptab" data-tab="website-intelligence" type="button" role="tab">Website Intelligence</button>
+    <button class="ptab" data-tab="search-intelligence" type="button" role="tab">Search Intelligence</button>
   </div>
 </div>
 <div class="shell" id="mentionsTab">
@@ -630,9 +631,175 @@
           <thead><tr><th>Crawl date</th><th>Status</th><th>Pages</th><th>Skipped</th><th>Unresolved</th><th>Metadata</th><th>Uploaded</th></tr></thead>
           <tbody id="wiCrawlHistory"></tbody>
         </table>
+
+        <div style="border-top:1px solid var(--line);margin-top:28px;padding-top:20px;">
+          <div class="panelhead" style="padding:0 0 14px;">
+            <div><h2 style="margin:0;font-size:17px;">Upload Search Console Data</h2><p style="margin:4px 0 0;">Upload a Google Search Console export (.xlsx). Each report sheet is staged as its own dataset -- review and publish them individually below.</p></div>
+          </div>
+          <div class="dropzone" id="gscDropzone">
+            <p><strong>Click to choose a file</strong> or drag a GSC export (.xlsx) here</p>
+            <input type="file" id="gscFileInput" accept=".xlsx" hidden />
+          </div>
+          <div id="gscUploadStatus" class="wi-status"></div>
+          <div id="gscValidationSummary" hidden>
+            <h3 style="margin:18px 0 10px;font-size:14px;">Staged datasets from this upload</h3>
+            <div id="gscDatasetCards"></div>
+          </div>
+
+          <h3 style="font-size:14px;margin:26px 0 4px;">GSC import history</h3>
+          <table class="crawl-history">
+            <thead><tr><th>Type</th><th>Reporting period</th><th>Confidence</th><th>Status</th><th>Rows</th><th>Uploaded</th><th></th></tr></thead>
+            <tbody id="gscDatasetHistory"></tbody>
+          </table>
+        </div>
       </div>
     </div>
   </section>
+</div>
+
+<div class="wi-shell" id="siTab" hidden>
+  <div style="position:relative">
+    <a class="wi-adminlink" href="#" id="siAdminLink">Admin: Upload GSC Data</a>
+    <nav class="wi-subnav" aria-label="Search Intelligence section">
+      <div class="wi-subnav-inner" id="siSubnav">
+        <button class="wi-subtab" data-sipane="overview" type="button">Overview</button>
+        <button class="wi-subtab" data-sipane="keywords" type="button">Keyword Explorer</button>
+        <button class="wi-subtab" data-sipane="pages" type="button">Landing Page Explorer</button>
+      </div>
+    </nav>
+  </div>
+
+  <div class="wi-content wi-wide" id="siPaneOverview">
+    <div class="wi-header" style="text-align:left;margin-bottom:18px;">
+      <h1 style="font-size:20px;">Search Intelligence Overview</h1>
+      <p>What customers are searching for, from Google Search Console</p>
+    </div>
+    <div class="empty" id="siEmptyNoData" hidden>No Search Console data has been published yet.</div>
+    <div id="siOverviewBody" hidden>
+      <section class="wa-stats" aria-label="Search performance stats">
+        <article class="card kpi"><div class="label">Total clicks</div><div class="value" id="siTotalClicks">–</div></article>
+        <article class="card kpi"><div class="label">Total impressions</div><div class="value" id="siTotalImpressions">–</div></article>
+        <article class="card kpi"><div class="label">CTR</div><div class="value" id="siCtr">–</div></article>
+        <article class="card kpi"><div class="label">Average position</div><div class="value" id="siAvgPosition">–</div></article>
+      </section>
+      <p style="color:var(--muted);font-size:12.5px;margin:4px 2px 18px;" id="siPeriodNote"></p>
+
+      <div class="card" style="padding:16px 18px;margin-bottom:18px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+          <h2 style="font-size:14px;margin:0;">Daily organic performance</h2>
+          <div class="seg" id="siMetricToggle" role="group" aria-label="Chart metric">
+            <button class="on" data-metric="clicks" type="button">Clicks</button>
+            <button data-metric="impressions" type="button">Impressions</button>
+            <button data-metric="ctr" type="button">CTR</button>
+            <button data-metric="position" type="button">Avg. position</button>
+          </div>
+        </div>
+        <div class="chart-wrap" style="height:260px;"><canvas id="siTrendChart"></canvas></div>
+      </div>
+
+      <div class="card" style="padding:16px 18px;">
+        <h2 style="font-size:14px;margin:0 0 10px;">Dataset coverage</h2>
+        <table class="crawl-history">
+          <thead><tr><th>Dataset</th><th>Reporting period</th><th>Confidence</th><th>Rows</th></tr></thead>
+          <tbody id="siCoverageTable"></tbody>
+        </table>
+        <p style="color:var(--muted);font-size:12px;margin:10px 2px 0;">Last GSC upload: <span id="siLastUpload">–</span></p>
+      </div>
+    </div>
+  </div>
+
+  <div class="wi-content wi-wide" id="siPaneKeywords" hidden>
+    <div class="wi-header" style="text-align:left;margin-bottom:18px;">
+      <h1 style="font-size:20px;">Keyword Explorer</h1>
+      <p>Search queries that led to the Melbourne Airport website, from Google Search Console</p>
+    </div>
+    <div class="empty" id="siKeywordsEmptyNoData" hidden>No Search Console keyword data has been published yet.</div>
+    <div id="siKeywordsBody" hidden>
+      <p style="color:var(--muted);font-size:12px;margin:0 0 12px;" id="siKeywordsPeriodNote"></p>
+      <section class="wi-filters" aria-label="Keyword filters">
+        <div class="field search"><label for="siKeywordQuery">Search</label><input class="control" id="siKeywordQuery" placeholder="Search query or phrase" /></div>
+        <div class="field"><label for="siMinClicks">Min clicks</label><input class="control" id="siMinClicks" type="number" min="0" /></div>
+        <div class="field"><label for="siMinImpressions">Min impressions</label><input class="control" id="siMinImpressions" type="number" min="0" /></div>
+        <div class="field"><label for="siMinCtr">Min CTR %</label><input class="control" id="siMinCtr" type="number" min="0" max="100" /></div>
+        <div class="field"><label for="siMaxPosition">Max position</label><input class="control" id="siMaxPosition" type="number" min="0" /></div>
+        <button class="clear" id="siKeywordClearBtn" type="button">Clear</button>
+      </section>
+      <div class="wa-toolbar">
+        <span class="wi-count" id="siKeywordCount"></span>
+        <button class="btn" id="siKeywordExportBtn" type="button">Export CSV (all filtered)</button>
+      </div>
+      <div class="card" style="padding:0;">
+        <div class="tablewrap">
+          <table id="siKeywordTable">
+            <thead><tr id="siKeywordTableHead"></tr></thead>
+            <tbody id="siKeywordTableBody"></tbody>
+          </table>
+        </div>
+        <div class="footerline">
+          <span id="siKeywordPagerSummary"></span>
+          <div class="pager" id="siKeywordPager"></div>
+        </div>
+      </div>
+
+      <div class="card" id="siKeywordDetail" hidden style="margin-top:16px;">
+        <div class="panelhead">
+          <div><h2 id="siKeywordDetailTitle" style="font-size:14.5px;margin:0;"></h2><p id="siKeywordDetailSub"></p></div>
+        </div>
+        <div class="tablewrap">
+          <table>
+            <thead><tr><th>Landing page</th><th>Clicks</th><th>Impressions</th><th>CTR</th><th>Position</th></tr></thead>
+            <tbody id="siKeywordDetailRows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="wi-content wi-wide" id="siPanePages" hidden>
+    <div class="wi-header" style="text-align:left;margin-bottom:18px;">
+      <h1 style="font-size:20px;">Landing Page Explorer</h1>
+      <p>Which pages customers land on from search, from Google Search Console</p>
+    </div>
+    <div class="empty" id="siPagesEmptyNoData" hidden>No Search Console landing page data has been published yet.</div>
+    <div id="siPagesBody" hidden>
+      <p style="color:var(--muted);font-size:12px;margin:0 0 12px;" id="siPagesPeriodNote"></p>
+      <section class="wi-filters" aria-label="Landing page filters">
+        <div class="field search"><label for="siPageQuery">Search</label><input class="control" id="siPageQuery" placeholder="URL or page title" /></div>
+        <div class="field"><label for="siPageDirectory">Directory</label><input class="control" id="siPageDirectory" placeholder="/parking-product" /></div>
+        <div class="field"><label for="siPageMinClicks">Min clicks</label><input class="control" id="siPageMinClicks" type="number" min="0" /></div>
+        <div class="field"><label for="siPageMinImpressions">Min impressions</label><input class="control" id="siPageMinImpressions" type="number" min="0" /></div>
+        <button class="clear" id="siPageClearBtn" type="button">Clear</button>
+      </section>
+      <div class="wa-toolbar">
+        <span class="wi-count" id="siPageCount"></span>
+        <button class="btn" id="siPageExportBtn" type="button">Export CSV (all filtered)</button>
+      </div>
+      <div class="card" style="padding:0;">
+        <div class="tablewrap">
+          <table id="siPageTable">
+            <thead><tr id="siPageTableHead"></tr></thead>
+            <tbody id="siPageTableBody"></tbody>
+          </table>
+        </div>
+        <div class="footerline">
+          <span id="siPagePagerSummary"></span>
+          <div class="pager" id="siPagePager"></div>
+        </div>
+      </div>
+
+      <div class="card" id="siPageDetail" hidden style="margin-top:16px;">
+        <div class="panelhead">
+          <div><h2 id="siPageDetailTitle" style="font-size:14.5px;margin:0;"></h2><p id="siPageDetailSub"></p></div>
+        </div>
+        <div class="tablewrap">
+          <table>
+            <thead><tr><th>Query</th><th>Clicks</th><th>Impressions</th><th>CTR</th><th>Position</th></tr></thead>
+            <tbody id="siPageDetailRows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script src="app.js"></script>

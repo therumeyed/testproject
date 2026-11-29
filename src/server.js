@@ -19,6 +19,9 @@ const { stageUpload } = require('./airportSearch/ingest');
 const { buildDirectoryTree, serializeTree, flattenDirectories, collectPagesUnderDirectory } = require('./airportSearch/siteArchitecture');
 const { queryInventory, paginate, COLUMNS: INVENTORY_COLUMNS } = require('./airportSearch/contentInventory');
 const { applyViewMode, statLabelForUniqueGroups, crawlHasMetadata } = require('./airportSearch/viewModes');
+const searchIntelDb = require('./searchIntelligence/db');
+const { ingestWorkbook } = require('./searchIntelligence/ingestGsc');
+const searchIntelQuery = require('./searchIntelligence/query');
 
 const app = express();
 // The Website Architecture tree (src/airportSearch/siteArchitecture.js) can
@@ -683,6 +686,130 @@ app.get('/admin/airport-search/export', requireAdmin, async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------
+// Search Intelligence (Google Search Console) -- its own logical schema in
+// the same database as Website Intelligence (AIRPORT_INTEL_DATABASE_URL),
+// kept independent of crawl generations: a GSC upload never requires a
+// Screaming Frog re-crawl and vice versa. See
+// src/searchIntelligence/db.js for the staged/published/superseded dataset
+// lifecycle (one per (type, reporting period), mirroring crawl generations).
+// ---------------------------------------------------------------------
+
+app.post('/admin/gsc/upload', requireAdmin, express.raw({ type: ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/octet-stream'], limit: '50mb' }), async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+    return res.status(400).json({ error: 'request body must be an .xlsx file' });
+  }
+  const confirmReplace = req.get('X-Confirm-Replace-Staged') === 'true';
+  try {
+    const result = await ingestWorkbook(req.body, { filename: req.get('X-Filename') || null, confirmReplace });
+    if (result.needsConfirmation) return res.status(409).json({ ok: false, error: 'existing_staged_dataset', existingStagedDataset: result.existing });
+    if (!result.ok) return res.status(400).json(result);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/admin/gsc/datasets', requireAdmin, async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const datasets = await searchIntelDb.listDatasets({ datasetType: req.query.datasetType });
+  res.json({ ok: true, datasets });
+});
+
+app.post('/admin/gsc/datasets/:id/publish', requireAdmin, async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'invalid dataset id' });
+  const published = await searchIntelDb.publishDataset(id);
+  if (!published) return res.status(409).json({ ok: false, error: 'no staged dataset with that id is awaiting publish' });
+  res.json({ ok: true, datasetId: id });
+});
+
+// Lets an admin correct or confirm a dataset's reporting period after the
+// fact -- no re-upload required, since most periods in this release are
+// inferred, not read from an explicit date column (see ingestGsc.js).
+app.patch('/admin/gsc/datasets/:id/period', requireAdmin, express.json(), async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'invalid dataset id' });
+  const { periodStart, periodEnd, note } = req.body || {};
+  await searchIntelDb.updateDatasetPeriod(id, { periodStart, periodEnd, periodConfidence: 'user_confirmed', periodNote: note });
+  res.json({ ok: true });
+});
+
+app.get('/api/search-intelligence/overview', async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const data = await searchIntelQuery.getOverview({ datasetId: req.query.datasetId, from: req.query.from, to: req.query.to });
+  res.json({ ok: true, ...data });
+});
+
+app.get('/api/search-intelligence/keywords', async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const data = await searchIntelQuery.queryKeywords(parseKeywordQuery(req.query));
+  res.json({ ok: true, ...data });
+});
+
+app.get('/api/search-intelligence/keywords/export', async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const data = await searchIntelQuery.queryKeywords({ ...parseKeywordQuery(req.query), unpaginated: true });
+  const cols = ['query', 'clicks', 'impressions', 'ctr', 'position', 'landingPageCount'];
+  const csvEscape = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [cols.join(',')].concat((data.results || []).map((r) => cols.map((c) => csvEscape(r[c])).join(',')));
+  res.set('Content-Type', 'text/csv').set('Content-Disposition', 'attachment; filename="search-intelligence-keywords.csv"');
+  res.send(lines.join('\n'));
+});
+
+app.get('/api/search-intelligence/keyword-pages', async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  if (!req.query.query) return res.status(400).json({ error: 'query parameter "query" is required' });
+  const data = await searchIntelQuery.getKeywordLandingPages(req.query.query, { datasetId: req.query.datasetId });
+  res.json({ ok: true, ...data });
+});
+
+function parseKeywordQuery(q) {
+  return {
+    datasetId: q.datasetId, q: q.q, sortBy: q.sortBy, sortDir: q.sortDir, page: q.page, pageSize: q.pageSize,
+    minClicks: numOrUndef(q.minClicks), maxClicks: numOrUndef(q.maxClicks),
+    minImpressions: numOrUndef(q.minImpressions), maxImpressions: numOrUndef(q.maxImpressions),
+    minCtr: numOrUndef(q.minCtr), maxCtr: numOrUndef(q.maxCtr),
+    minPosition: numOrUndef(q.minPosition), maxPosition: numOrUndef(q.maxPosition)
+  };
+}
+function parsePageQuery(q) {
+  return { ...parseKeywordQuery(q), directory: q.directory };
+}
+function numOrUndef(v) { return v === undefined || v === '' ? undefined : Number(v); }
+
+app.get('/api/search-intelligence/pages', async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const data = await searchIntelQuery.queryLandingPages(parsePageQuery(req.query));
+  res.json({ ok: true, ...data });
+});
+
+app.get('/api/search-intelligence/pages/export', async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const data = await searchIntelQuery.queryLandingPages({ ...parsePageQuery(req.query), unpaginated: true });
+  const cols = ['url', 'websiteTitle', 'clicks', 'impressions', 'ctr', 'position', 'queryCount', 'matchStatus'];
+  const csvEscape = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [cols.join(',')].concat((data.results || []).map((r) => cols.map((c) => csvEscape(r[c])).join(',')));
+  res.set('Content-Type', 'text/csv').set('Content-Disposition', 'attachment; filename="search-intelligence-pages.csv"');
+  res.send(lines.join('\n'));
+});
+
+app.get('/api/search-intelligence/page-queries', async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  if (!req.query.normalizedUrl) return res.status(400).json({ error: 'query parameter "normalizedUrl" is required' });
+  const data = await searchIntelQuery.getPageKeywords(req.query.normalizedUrl, { datasetId: req.query.datasetId });
+  res.json({ ok: true, ...data });
+});
+
+app.get('/api/search-intelligence/url-matching-report', async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const data = await searchIntelQuery.getUrlMatchingReport({ datasetId: req.query.datasetId });
+  res.json({ ok: true, ...data });
+});
+
 const port = process.env.PORT || 3000;
 
 // The airport-search schema lives in its own optional database
@@ -696,7 +823,14 @@ function initAirportSearchSchema() {
   });
 }
 
-Promise.all([initSchemaWithRetry(), initAirportSearchSchema()])
+function initSearchIntelligenceSchema() {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return Promise.resolve();
+  return searchIntelDb.initSchema().catch((err) => {
+    console.error('Failed to init search_intelligence schema (feature will be unavailable):', err);
+  });
+}
+
+Promise.all([initSchemaWithRetry(), initAirportSearchSchema(), initSearchIntelligenceSchema()])
   .then(() => {
     app.listen(port, () => console.log(`Dashboard listening on port ${port}`));
   })
