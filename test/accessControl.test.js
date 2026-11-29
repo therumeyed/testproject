@@ -185,27 +185,29 @@ describe('access control across every tier (DB-backed, real server)', { skip }, 
     assert.equal(res.status, 403);
   });
 
-  test('clients only ever see published Strategic Intelligence investigations -- enforced server-side, not just hidden in the UI', async () => {
+  test('admin-only preview mode: client-tier Strategic Intelligence routes 404 even for a published investigation when STRATEGIC_INTELLIGENCE_CLIENT_ENABLED is unset', async () => {
     process.env.AIRPORT_INTEL_DATABASE_URL = TEST_AIRPORT_INTEL_DATABASE_URL;
     const siDb = require('../src/strategicIntelligence/db');
     await siDb.initSchema();
     const draft = await siDb.createInvestigation({ topic: 'Draft topic, never shown to clients', dataSources: ['mentions'], depth: 'quick' });
-    const published = await siDb.createInvestigation({ topic: 'Published topic', dataSources: ['mentions'], depth: 'quick' });
+    const published = await siDb.createInvestigation({ topic: 'Published topic (preview mode)', dataSources: ['mentions'], depth: 'quick' });
     await siDb.markCompleted(published.id, { aiReport: { executiveSummary: 'ok', keyFindings: [] }, model: 'test', promptVersion: 'test', durationMs: 1 });
     await siDb.setLifecycle(published.id, 'published');
 
-    const clientList = await (await fetch(`${BASE}/api/strategic-intelligence/investigations`, { headers: { Authorization: `Bearer ${CLIENT_TOKEN}` } })).json();
-    assert.ok(clientList.investigations.every((i) => i.id !== draft.id), 'draft investigation must never appear in the client-tier list');
-    assert.ok(clientList.investigations.some((i) => i.id === published.id), 'published investigation should appear in the client-tier list');
-
-    const clientDraftDetail = await fetch(`${BASE}/api/strategic-intelligence/investigations/${draft.id}`, { headers: { Authorization: `Bearer ${CLIENT_TOKEN}` } });
-    assert.equal(clientDraftDetail.status, 404, 'a client must not be able to fetch a draft investigation by id either');
+    // This spawned server never sets STRATEGIC_INTELLIGENCE_CLIENT_ENABLED --
+    // the default, admin-only-preview state. Even a published investigation
+    // must be invisible to a client here.
+    const clientListRes = await fetch(`${BASE}/api/strategic-intelligence/investigations`, { headers: { Authorization: `Bearer ${CLIENT_TOKEN}` } });
+    assert.equal(clientListRes.status, 404, 'client-tier list route must 404 while client access is disabled, regardless of published content');
 
     const clientPublishedDetail = await fetch(`${BASE}/api/strategic-intelligence/investigations/${published.id}`, { headers: { Authorization: `Bearer ${CLIENT_TOKEN}` } });
-    assert.equal(clientPublishedDetail.status, 200);
+    assert.equal(clientPublishedDetail.status, 404, 'client-tier detail route must 404 for a published investigation too while disabled');
 
+    // Admin visibility is completely unaffected by this flag -- admins can
+    // always see everything regardless of lifecycle or the client-enabled switch.
     const adminList = await (await fetch(`${BASE}/admin/strategic-intelligence/investigations`, { headers: { Authorization: `Bearer ${ADMIN_TOKEN}` } })).json();
-    assert.ok(adminList.investigations.some((i) => i.id === draft.id), 'admin should see the draft investigation too');
+    assert.ok(adminList.investigations.some((i) => i.id === draft.id), 'admin should see the draft investigation');
+    assert.ok(adminList.investigations.some((i) => i.id === published.id), 'admin should see the published investigation too');
   });
 
   test('creating a Strategic Intelligence investigation requires admin, never just a client token', async () => {
@@ -223,6 +225,53 @@ describe('access control across every tier (DB-backed, real server)', { skip }, 
       if (res.status === 429) { sawTooMany = true; break; }
     }
     assert.ok(sawTooMany, 'expected /auth/login to start returning 429 after enough attempts in one window');
+  });
+});
+
+const SI_ENABLED_PORT = process.env.ACCESS_CONTROL_SI_ENABLED_TEST_PORT || 3990;
+const SI_ENABLED_BASE = `http://localhost:${SI_ENABLED_PORT}`;
+
+describe('Strategic Intelligence client access once STRATEGIC_INTELLIGENCE_CLIENT_ENABLED=true (DB-backed, real server)', { skip }, () => {
+  let serverProcess;
+
+  before(async () => {
+    const env = {
+      ...process.env, DATABASE_URL: TEST_DATABASE_URL, AIRPORT_INTEL_DATABASE_URL: TEST_AIRPORT_INTEL_DATABASE_URL,
+      PORT: String(SI_ENABLED_PORT), CLIENT_TOKEN, ADMIN_TOKEN, STRATEGIC_INTELLIGENCE_CLIENT_ENABLED: 'true'
+    };
+    serverProcess = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], { env, stdio: 'ignore' });
+    for (let i = 0; i < 50; i++) {
+      try {
+        const res = await fetch(`${SI_ENABLED_BASE}/health`);
+        if (res.ok) return;
+      } catch {
+        // not up yet
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    throw new Error('server did not come up in time');
+  });
+
+  after(() => serverProcess.kill());
+
+  test('once enabled, clients see published investigations but still never drafts', async () => {
+    process.env.AIRPORT_INTEL_DATABASE_URL = TEST_AIRPORT_INTEL_DATABASE_URL;
+    const siDb = require('../src/strategicIntelligence/db');
+    await siDb.initSchema();
+    const draft = await siDb.createInvestigation({ topic: 'Draft, still hidden once enabled', dataSources: ['mentions'], depth: 'quick' });
+    const published = await siDb.createInvestigation({ topic: 'Published, visible once enabled', dataSources: ['mentions'], depth: 'quick' });
+    await siDb.markCompleted(published.id, { aiReport: { executiveSummary: 'ok', keyFindings: [] }, model: 'test', promptVersion: 'test', durationMs: 1 });
+    await siDb.setLifecycle(published.id, 'published');
+
+    const clientList = await (await fetch(`${SI_ENABLED_BASE}/api/strategic-intelligence/investigations`, { headers: { Authorization: `Bearer ${CLIENT_TOKEN}` } })).json();
+    assert.ok(clientList.investigations.every((i) => i.id !== draft.id), 'draft must still never appear, even once client access is enabled');
+    assert.ok(clientList.investigations.some((i) => i.id === published.id), 'published investigation should now appear');
+
+    const clientPublishedDetail = await fetch(`${SI_ENABLED_BASE}/api/strategic-intelligence/investigations/${published.id}`, { headers: { Authorization: `Bearer ${CLIENT_TOKEN}` } });
+    assert.equal(clientPublishedDetail.status, 200);
+
+    const clientDraftDetail = await fetch(`${SI_ENABLED_BASE}/api/strategic-intelligence/investigations/${draft.id}`, { headers: { Authorization: `Bearer ${CLIENT_TOKEN}` } });
+    assert.equal(clientDraftDetail.status, 404, 'the lifecycle check still applies independently of the enabled flag');
   });
 });
 

@@ -41,6 +41,8 @@ envVarGroups:
         sync: false
       - key: AIRPORT_INTEL_DATABASE_URL
         sync: false
+      - key: STRATEGIC_INTELLIGENCE_CLIENT_ENABLED
+        sync: false
 
 services:
   - type: web

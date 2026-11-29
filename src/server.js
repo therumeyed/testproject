@@ -1037,13 +1037,25 @@ app.patch('/admin/strategic-intelligence/investigations/:id/lifecycle', express.
 });
 
 // Client-tier: published reports only, enforced here regardless of what
-// the frontend does or doesn't show.
+// the frontend does or doesn't show. Additionally gated on
+// STRATEGIC_INTELLIGENCE_CLIENT_ENABLED -- unset/false during the
+// admin-only preview period, so clients get a 404 here even for an
+// already-published report, independent of and in addition to the
+// lifecycle check below. Flipping this to "true" later (a config change,
+// no deploy of new code) is the only step needed to let clients see
+// whatever's already published at that point.
+function strategicIntelligenceClientEnabled() {
+  return process.env.STRATEGIC_INTELLIGENCE_CLIENT_ENABLED === 'true';
+}
+
 app.get('/api/strategic-intelligence/investigations', requireClient, async (req, res) => {
+  if (!strategicIntelligenceClientEnabled()) return res.status(404).json({ error: 'not found' });
   const investigations = await siDb.listInvestigations({ clientVisible: true, q: req.query.q });
   res.json({ ok: true, investigations });
 });
 
 app.get('/api/strategic-intelligence/investigations/:id', requireClient, async (req, res) => {
+  if (!strategicIntelligenceClientEnabled()) return res.status(404).json({ error: 'not found' });
   const investigation = await siDb.getInvestigation(req.params.id);
   if (!investigation || investigation.lifecycle_status !== 'published') return res.status(404).json({ error: 'not found' });
   res.json({

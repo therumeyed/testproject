@@ -166,6 +166,15 @@ function render() {
 }
 
 function applyProductTabVisibility() {
+  // Admin-only preview: the whole Strategic Intelligence tab is invisible
+  // to the client role, not just the investigation-creation form inside
+  // it -- a client reaching here via a stale/guessed ?tab= URL param is
+  // bounced back to Mentions rather than shown an empty shell. The server
+  // independently 404s the client-tier routes regardless of this.
+  const strategicTabButton = document.querySelector('.ptab[data-tab="strategic-intelligence"]');
+  if (strategicTabButton) strategicTabButton.hidden = !stIsAdmin();
+  if (state.tab === 'strategic-intelligence' && !stIsAdmin()) state.tab = 'mentions';
+
   document.getElementById('mentionsTab').hidden = state.tab !== 'mentions';
   document.getElementById('wiTab').hidden = state.tab !== 'website-intelligence';
   document.getElementById('siTab').hidden = state.tab !== 'search-intelligence';
