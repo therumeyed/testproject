@@ -134,4 +134,61 @@ describe('access control across every tier (DB-backed, real server)', { skip }, 
     const resetRes = await fetch(`${BASE}/admin/reset-mentions`, { method: 'POST', headers: { Authorization: `Bearer ${CLIENT_TOKEN}` } });
     assert.equal(resetRes.status, 403);
   });
+
+  test('sign-in attempts are rate-limited', async () => {
+    let sawTooMany = false;
+    for (let i = 0; i < 15; i++) {
+      const res = await fetch(`${BASE}/auth/login`, { method: 'POST', headers: { Authorization: 'Bearer nonsense' } });
+      if (res.status === 429) { sawTooMany = true; break; }
+    }
+    assert.ok(sawTooMany, 'expected /auth/login to start returning 429 after enough attempts in one window');
+  });
+});
+
+const NO_TOKEN_PORT = process.env.ACCESS_CONTROL_NO_TOKEN_TEST_PORT || 3992;
+const NO_TOKEN_BASE = `http://localhost:${NO_TOKEN_PORT}`;
+
+describe('missing auth configuration fails closed, never open (DB-backed, real server)', { skip }, () => {
+  let serverProcess;
+
+  before(async () => {
+    // Deliberately start the server with NEITHER token configured --
+    // confirms a misconfigured deploy locks everything out rather than
+    // leaving client/GSC data publicly reachable.
+    const env = { ...process.env, DATABASE_URL: TEST_DATABASE_URL, AIRPORT_INTEL_DATABASE_URL: TEST_AIRPORT_INTEL_DATABASE_URL, PORT: String(NO_TOKEN_PORT) };
+    delete env.ADMIN_TOKEN;
+    delete env.CLIENT_TOKEN;
+    serverProcess = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], { env, stdio: 'ignore' });
+    for (let i = 0; i < 50; i++) {
+      try {
+        const res = await fetch(`${NO_TOKEN_BASE}/health`);
+        if (res.ok) return;
+      } catch {
+        // not up yet
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    throw new Error('server did not come up in time');
+  });
+
+  after(() => serverProcess.kill());
+
+  test('every client-tier route rejects every request, including an empty token', async () => {
+    for (const route of CLIENT_ROUTES) {
+      assert.equal((await fetch(`${NO_TOKEN_BASE}${route}`)).status, 403, `${route} should be 403 with no tokens configured`);
+      const withEmptyBearer = await fetch(`${NO_TOKEN_BASE}${route}`, { headers: { Authorization: 'Bearer ' } });
+      assert.equal(withEmptyBearer.status, 403, `${route} should be 403 for an empty bearer token with no tokens configured`);
+    }
+  });
+
+  test('admin-tier routes reject every request', async () => {
+    for (const route of ADMIN_ROUTES_GET) {
+      assert.equal((await fetch(`${NO_TOKEN_BASE}${route}`)).status, 403, `${route} should be 403 with no tokens configured`);
+    }
+  });
+
+  test('/auth/login rejects everything, never grants a role', async () => {
+    const res = await fetch(`${NO_TOKEN_BASE}/auth/login`, { method: 'POST', headers: { Authorization: 'Bearer anything-at-all' } });
+    assert.equal(res.status, 403);
+  });
 });

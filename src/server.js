@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const compression = require('compression');
+const rateLimit = require('express-rate-limit');
 const path = require('path');
 const {
   pool, initSchemaWithRetry, setManualCategory, getUnclassifiedMentions, getMentionsNeedingCategoryBackfill,
@@ -24,6 +25,14 @@ const { ingestWorkbook } = require('./searchIntelligence/ingestGsc');
 const searchIntelQuery = require('./searchIntelligence/query');
 
 const app = express();
+// Render (like most PaaS) terminates TLS and proxies every request through
+// exactly one hop in front of this process. Trusting that one hop (rather
+// than leaving it unset, or blindly trusting the whole X-Forwarded-For
+// chain) is what makes req.ip resolve to the real visitor instead of either
+// collapsing every visitor onto the proxy's own address (which would turn
+// per-IP rate limiting below into one shared global limit) or letting a
+// client forge its own X-Forwarded-For to pick an arbitrary trusted IP.
+app.set('trust proxy', 1);
 // The Website Architecture tree (src/airportSearch/siteArchitecture.js) can
 // run to a few MB of JSON for a large crawl -- compresses well (plain text/
 // repeated keys), so this keeps that page responsive without needing to
@@ -60,13 +69,27 @@ function requireClient(req, res, next) {
   next();
 }
 
+// Caps brute-force guessing of either token at the sign-in endpoint. The
+// token's own entropy is the real defence; this just slows a scripted
+// guesser down to a crawl. Counts every call (express-rate-limit's default),
+// not just failures, so it also absorbs a runaway/looping client -- a
+// legitimate person mistyping a token a few times in 15 minutes is well
+// under the limit.
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'too many sign-in attempts, please try again later' }
+});
+
 // Single sign-in check for the whole app (the client-side gate in front of
 // every tab, not just the admin sections) -- validates whichever tier of
 // token the person entered and tells the frontend which one it was, so it
 // knows whether to also show admin-only controls. Doesn't create a
 // server-side session; same stateless bearer-token model as every other
 // route here, just fronted by a page now instead of only an admin link.
-app.post('/auth/login', (req, res) => {
+app.post('/auth/login', loginLimiter, (req, res) => {
   const role = authRole(req);
   if (!role) return res.status(403).json({ error: 'forbidden' });
   res.json({ ok: true, role });
@@ -800,6 +823,27 @@ app.get('/api/search-intelligence/keyword-pages', requireClient, async (req, res
   res.json({ ok: true, ...data });
 });
 
+// Browses the last-30-days query-to-page dataset's own queries directly --
+// independent of the year-to-date Queries dataset, so a query GSC's export
+// limits dropped from the YTD sheet is still discoverable. See
+// searchIntelQuery.queryRecentQueries for why these are page-level
+// relationship sums, not property-level query totals.
+app.get('/api/search-intelligence/recent-queries', requireClient, async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const data = await searchIntelQuery.queryRecentQueries(parseKeywordQuery(req.query));
+  res.json({ ok: true, ...data });
+});
+
+app.get('/api/search-intelligence/recent-queries/export', requireClient, async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const data = await searchIntelQuery.queryRecentQueries({ ...parseKeywordQuery(req.query), unpaginated: true });
+  const cols = ['query', 'clicks', 'impressions', 'ctr', 'position', 'landingPageCount'];
+  const csvEscape = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [cols.join(',')].concat((data.results || []).map((r) => cols.map((c) => csvEscape(r[c])).join(',')));
+  res.set('Content-Type', 'text/csv').set('Content-Disposition', 'attachment; filename="search-intelligence-recent-queries.csv"');
+  res.send(lines.join('\n'));
+});
+
 function parseKeywordQuery(q) {
   return {
     datasetId: q.datasetId, q: q.q, qExact: q.qExact === 'true', exclude: q.exclude,
@@ -863,6 +907,14 @@ function initSearchIntelligenceSchema() {
     console.error('Failed to init search_intelligence schema (feature will be unavailable):', err);
   });
 }
+
+// Neither token being set doesn't expose anything -- authRole() returns
+// null and every requireClient/requireAdmin check 403s -- but it does mean
+// nobody, including legitimate users, can sign in at all. Surfaced loudly
+// at startup so a missing env var in a new deploy is caught in the logs
+// immediately rather than discovered later as "the app won't let anyone in".
+if (!process.env.ADMIN_TOKEN) console.error('WARNING: ADMIN_TOKEN is not set -- admin sign-in and all /admin routes will reject every request.');
+if (!process.env.CLIENT_TOKEN) console.error('WARNING: CLIENT_TOKEN is not set -- client sign-in and every client-tier API/export route will reject every request.');
 
 Promise.all([initSchemaWithRetry(), initAirportSearchSchema(), initSearchIntelligenceSchema()])
   .then(() => {

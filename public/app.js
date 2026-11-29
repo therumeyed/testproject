@@ -40,6 +40,7 @@ const state = {
   wiAdminMode: false,
   wiPane: 'search',
   siPane: 'overview',
+  siKeywordMode: 'ytd',
   wiLimit: 20,
   wiLastQuery: '',
   wiLastTotalCount: 0,
@@ -1993,20 +1994,22 @@ function siKeywordQueryString(extra) {
 async function siLoadKeywords() {
   state.siKeywordPage = state.siKeywordPage || 1;
   const qs = siKeywordQueryString({ page: state.siKeywordPage, pageSize: 50 });
-  const data = await authFetch(`/api/search-intelligence/keywords?${qs}`).then((r) => r.json());
+  const endpoint = state.siKeywordMode === 'recent' ? '/api/search-intelligence/recent-queries' : '/api/search-intelligence/keywords';
+  const data = await authFetch(`${endpoint}?${qs}`).then((r) => r.json());
   state.siKeywordData = data;
   state.siKeywordRecentOnly = null;
   if (data.hasData) {
     await siEnsureDatasetsLoaded();
-    siPopulatePeriodSelect('siKeywordPeriod', 'queries', data.datasetId);
+    siPopulatePeriodSelect('siKeywordPeriod', state.siKeywordMode === 'recent' ? 'query_page' : 'queries', data.datasetId);
   }
   // A query absent from the year-to-date Queries export can still appear in
   // the last-30-days query-to-page dataset (GSC's own export/anonymisation
   // limits, not necessarily zero real activity -- see Overview) -- surface
   // that rather than letting a 0-result search look like it was never
-  // searched for at all.
+  // searched for at all. Only relevant in YTD mode -- "recent" mode already
+  // IS that page-level dataset, so there's nothing further to redirect to.
   const typedQuery = (state.siKeywordQuery || '').trim();
-  if (data.hasData && data.totalCount === 0 && typedQuery) {
+  if (state.siKeywordMode === 'ytd' && data.hasData && data.totalCount === 0 && typedQuery) {
     const recent = await authFetch(`/api/search-intelligence/keyword-pages?${new URLSearchParams({ query: typedQuery })}`).then((r) => r.json());
     if (recent.hasData && recent.pages && recent.pages.length) state.siKeywordRecentOnly = { query: typedQuery, ...recent };
   }
@@ -2019,13 +2022,30 @@ function siRenderKeywords() {
   const data = state.siKeywordData;
   const noData = document.getElementById('siKeywordsEmptyNoData');
   const body = document.getElementById('siKeywordsBody');
-  if (!data || !data.hasData) { noData.hidden = false; body.hidden = true; return; }
+  if (!data || !data.hasData) {
+    noData.textContent = state.siKeywordMode === 'recent'
+      ? 'No Search Console query-to-page data has been published yet.'
+      : 'No Search Console keyword data has been published yet.';
+    noData.hidden = false;
+    body.hidden = true;
+    return;
+  }
   noData.hidden = true;
   body.hidden = false;
 
-  document.getElementById('siKeywordsPeriodNote').textContent =
-    `Keyword metrics: ${formatCrawlDate(data.periodStart)} – ${formatCrawlDate(data.periodEnd)} (year-to-date).` +
-    (data.queryPageDataset ? ` Landing-page relationships below are from a SHORTER, separate period: ${formatCrawlDate(data.queryPageDataset.periodStart)} – ${formatCrawlDate(data.queryPageDataset.periodEnd)} -- they do not cover the full keyword history above.` : ' No landing-page relationship data is published.');
+  const periodLabelEl = document.getElementById('siKeywordPeriodLabel');
+  const noteEl = document.getElementById('siKeywordsPeriodNote');
+  if (state.siKeywordMode === 'recent') {
+    periodLabelEl.textContent = 'Reporting period (recent queries, page-level)';
+    noteEl.textContent =
+      `Recent queries: ${formatCrawlDate(data.periodStart)} – ${formatCrawlDate(data.periodEnd)} (last 30 days). ` +
+      'These metrics are derived from page-level query-to-page relationships -- summed across every landing page each query led to -- not from GSC\'s own property-level query totals, and can differ slightly from the Year-to-date Keywords view for the same query.';
+  } else {
+    periodLabelEl.textContent = 'Reporting period (keywords, year-to-date)';
+    noteEl.textContent =
+      `Keyword metrics: ${formatCrawlDate(data.periodStart)} – ${formatCrawlDate(data.periodEnd)} (year-to-date).` +
+      (data.queryPageDataset ? ` Landing-page relationships below are from a SHORTER, separate period: ${formatCrawlDate(data.queryPageDataset.periodStart)} – ${formatCrawlDate(data.queryPageDataset.periodEnd)} -- they do not cover the full keyword history above.` : ' No landing-page relationship data is published.');
+  }
 
   const agg = data.aggregate || {};
   document.getElementById('siKeywordAggClicks').textContent = siNum(agg.clicks);
@@ -2033,16 +2053,27 @@ function siRenderKeywords() {
   document.getElementById('siKeywordAggCtr').textContent = siPct(agg.ctr);
   document.getElementById('siKeywordAggPosition').textContent = siPos(agg.avgPosition);
 
+  const dupNoteEl = document.getElementById('siKeywordDuplicateNote');
+  if (state.siKeywordMode === 'ytd' && data.hasDuplicateQueryRows) {
+    const dupCount = data.totalCount - data.uniqueQueryCount;
+    dupNoteEl.hidden = false;
+    dupNoteEl.textContent = `${dupCount.toLocaleString()} query string${dupCount === 1 ? '' : 's'} below ${dupCount === 1 ? 'appears' : 'appear'} more than once with different metrics (${data.totalCount.toLocaleString()} rows across ${data.uniqueQueryCount.toLocaleString()} unique query strings) -- preserved as separate rows from the original export, not merged. The totals above sum every matching row, including duplicates; whether that double-counts one query's real traffic or correctly totals genuinely distinct measurements can't be determined from the export alone.`;
+  } else {
+    dupNoteEl.hidden = true;
+  }
+
   const recentOnlyEl = document.getElementById('siKeywordRecentOnly');
   if (state.siKeywordRecentOnly) {
     const r = state.siKeywordRecentOnly;
     recentOnlyEl.hidden = false;
-    recentOnlyEl.innerHTML = `No match for "${escapeHtml(r.query)}" in the year-to-date keyword dataset above, but it does appear in the last-30-days keyword-to-page data (${formatCrawlDate(r.periodStart)} – ${formatCrawlDate(r.periodEnd)}), with ${r.pages.length} associated landing page${r.pages.length === 1 ? '' : 's'}. This does not mean the query had no activity over the full year -- GSC's own export/anonymisation limits can omit lower-volume queries from longer-range reports.`;
+    recentOnlyEl.innerHTML = `No match for "${escapeHtml(r.query)}" in the year-to-date keyword dataset above, but it does appear in the last-30-days keyword-to-page data (${formatCrawlDate(r.periodStart)} – ${formatCrawlDate(r.periodEnd)}), with ${r.pages.length} associated landing page${r.pages.length === 1 ? '' : 's'}. This does not mean the query had no activity over the full year -- GSC's own export/anonymisation limits can omit lower-volume queries from longer-range reports. Switch to "Recent queries (page-level)" above to browse these directly.`;
   } else {
     recentOnlyEl.hidden = true;
   }
 
-  document.getElementById('siKeywordCount').textContent = `${data.totalCount.toLocaleString()} matching keyword${data.totalCount === 1 ? '' : 's'}`;
+  document.getElementById('siKeywordCount').textContent = state.siKeywordMode === 'recent'
+    ? `${data.totalCount.toLocaleString()} matching quer${data.totalCount === 1 ? 'y' : 'ies'}`
+    : `${data.totalCount.toLocaleString()} matching keyword${data.totalCount === 1 ? '' : 's'}`;
 
   const cols = Object.keys(SI_KEYWORD_COLUMNS);
   document.getElementById('siKeywordTableHead').innerHTML = cols.map((c) => {
@@ -2270,7 +2301,17 @@ function wireSearchIntelligenceEvents() {
     siLoadKeywords();
   });
   document.getElementById('siKeywordExportBtn').addEventListener('click', () => {
-    downloadWithAuth(`/api/search-intelligence/keywords/export?${siKeywordQueryString()}`, 'search-intelligence-keywords.csv');
+    const endpoint = state.siKeywordMode === 'recent' ? '/api/search-intelligence/recent-queries/export' : '/api/search-intelligence/keywords/export';
+    const filename = state.siKeywordMode === 'recent' ? 'search-intelligence-recent-queries.csv' : 'search-intelligence-keywords.csv';
+    downloadWithAuth(`${endpoint}?${siKeywordQueryString()}`, filename);
+  });
+  document.getElementById('siKeywordModeToggle').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-kwmode]');
+    if (!btn || state.siKeywordMode === btn.dataset.kwmode) return;
+    state.siKeywordMode = btn.dataset.kwmode;
+    document.querySelectorAll('#siKeywordModeToggle button').forEach((b) => b.classList.toggle('on', b === btn));
+    state.siKeywordPage = 1;
+    siLoadKeywords();
   });
 
   document.getElementById('siPagePeriod').addEventListener('change', (e) => {

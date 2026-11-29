@@ -92,6 +92,25 @@ function buildMetricFilters(params, filters) {
   return conditions;
 }
 
+// Same thresholds as buildMetricFilters, but written for a query grouped by
+// query_text (queryRecentQueries below) -- a HAVING clause over the
+// per-query sums, not a WHERE clause over raw rows.
+function buildMetricHavingFilters(params, filters) {
+  const conditions = [];
+  const add = (sql, value) => { params.push(value); conditions.push(sql.replace('?', `$${params.length}`)); };
+  const ctrExpr = 'CASE WHEN SUM(impressions) > 0 THEN SUM(clicks)::float / SUM(impressions) ELSE 0 END';
+  const posExpr = 'CASE WHEN SUM(impressions) > 0 THEN SUM(avg_position * impressions) / SUM(impressions) ELSE 0 END';
+  if (filters.minClicks != null) add('SUM(clicks) >= ?', filters.minClicks);
+  if (filters.maxClicks != null) add('SUM(clicks) <= ?', filters.maxClicks);
+  if (filters.minImpressions != null) add('SUM(impressions) >= ?', filters.minImpressions);
+  if (filters.maxImpressions != null) add('SUM(impressions) <= ?', filters.maxImpressions);
+  if (filters.minCtr != null) add(`(${ctrExpr}) >= ?`, filters.minCtr);
+  if (filters.maxCtr != null) add(`(${ctrExpr}) <= ?`, filters.maxCtr);
+  if (filters.minPosition != null) add(`(${posExpr}) >= ?`, filters.minPosition);
+  if (filters.maxPosition != null) add(`(${posExpr}) <= ?`, filters.maxPosition);
+  return conditions;
+}
+
 const KEYWORD_SORT_COLUMNS = { query: 'query_text', clicks: 'clicks', impressions: 'impressions', ctr: 'ctr', position: 'avg_position' };
 
 async function queryKeywords({ datasetId, q, qExact, exclude, sortBy, sortDir, page = 1, pageSize = 50, unpaginated = false, ...filters } = {}) {
@@ -121,8 +140,20 @@ async function queryKeywords({ datasetId, q, qExact, exclude, sortBy, sortDir, p
   // totals -- clicks/impressions summed, CTR recomputed from those sums
   // (never averaged), average position impression-weighted -- so the
   // aggregate always matches exactly what the table below it is showing.
+  //
+  // count(DISTINCT query_text) is tracked alongside count(*) because the
+  // source workbook can (rarely) carry the same exact query string twice
+  // with different metrics -- preserved as two separate rows per the
+  // brief, never merged -- so "total" (rows) and "unique queries" can
+  // differ by a small amount. The aggregate SUM below still includes both
+  // rows' clicks/impressions; whether that double-counts one real query's
+  // traffic or correctly totals two genuinely distinct measurements is not
+  // something this pipeline can determine from the export alone, so it is
+  // surfaced to the caller (hasDuplicateQueryRows) rather than silently
+  // assumed either way.
   const countRes = await pool.query(
     `SELECT count(*)::int AS total,
+            count(DISTINCT query_text)::int AS unique_queries,
             COALESCE(SUM(clicks), 0)::bigint AS clicks,
             COALESCE(SUM(impressions), 0)::bigint AS impressions,
             CASE WHEN SUM(impressions) > 0 THEN SUM(clicks)::float / SUM(impressions) ELSE 0 END AS ctr,
@@ -181,6 +212,8 @@ async function queryKeywords({ datasetId, q, qExact, exclude, sortBy, sortDir, p
     periodEnd: (await getDatasetMeta(resolvedId)).period_end,
     queryPageDataset: qpMeta ? { id: qpMeta.id, periodStart: qpMeta.period_start, periodEnd: qpMeta.period_end } : null,
     totalCount: countRes.rows[0].total,
+    uniqueQueryCount: countRes.rows[0].unique_queries,
+    hasDuplicateQueryRows: countRes.rows[0].unique_queries < countRes.rows[0].total,
     aggregate: {
       clicks: countRes.rows[0].clicks,
       impressions: countRes.rows[0].impressions,
@@ -211,6 +244,98 @@ async function getKeywordLandingPages(query, { datasetId } = {}) {
     [resolvedId, query]
   );
   return { hasData: true, datasetId: resolvedId, periodStart: meta.period_start, periodEnd: meta.period_end, pages: rows };
+}
+
+const RECENT_QUERY_SORT_COLUMNS = { query: 'query', clicks: 'clicks', impressions: 'impressions', ctr: 'ctr', position: 'position', landingPageCount: 'landing_page_count' };
+
+// Browses the last-30-days query-to-page dataset directly, aggregated by
+// query text across every landing page that query led to -- independent of
+// the year-to-date Queries dataset, so a query that GSC's own export
+// limits dropped from the YTD sheet (see the ingestion discrepancy notes)
+// is still fully searchable. These are page-level relationship sums, not
+// GSC's own property-level query totals, and the caller is expected to
+// label them as such (see the UI's "derived from page-level relationships"
+// note). Grouping by query_text here means each query appears at most
+// once, regardless of how many landing pages it maps to -- so, unlike the
+// year-to-date Queries dataset, this view cannot itself suffer the
+// duplicate-row double-counting question raised for Keyword Explorer.
+async function queryRecentQueries({ datasetId, q, qExact, exclude, sortBy, sortDir, page = 1, pageSize = 50, unpaginated = false, ...filters } = {}) {
+  const resolvedId = await resolveDatasetId('query_page', datasetId);
+  if (!resolvedId) return { hasData: false };
+
+  const params = [resolvedId];
+  const conditions = ['dataset_id = $1'];
+  if (q) {
+    params.push(qExact ? q : `%${q}%`);
+    conditions.push(`query_text ILIKE $${params.length}`);
+  }
+  for (const term of parseExcludeTerms(exclude)) {
+    params.push(`%${term}%`);
+    conditions.push(`query_text NOT ILIKE $${params.length}`);
+  }
+  const where = conditions.join(' AND ');
+  const having = buildMetricHavingFilters(params, filters);
+  const havingClause = having.length ? `HAVING ${having.join(' AND ')}` : '';
+
+  const sortCol = RECENT_QUERY_SORT_COLUMNS[sortBy] || 'clicks';
+  const dir = sortDir === 'asc' ? 'ASC' : 'DESC';
+  const safePage = Math.max(1, Number(page) || 1);
+  const safePageSize = Math.min(Math.max(Number(pageSize) || 50, 1), 500);
+  const offset = (safePage - 1) * safePageSize;
+
+  const groupedCte = `
+    SELECT query_text AS query,
+           SUM(clicks)::bigint AS clicks,
+           SUM(impressions)::bigint AS impressions,
+           CASE WHEN SUM(impressions) > 0 THEN SUM(clicks)::float / SUM(impressions) ELSE 0 END AS ctr,
+           CASE WHEN SUM(impressions) > 0 THEN SUM(avg_position * impressions) / SUM(impressions) ELSE 0 END AS position,
+           count(DISTINCT normalized_url)::int AS landing_page_count
+    FROM search_intelligence.gsc_query_page_performance
+    WHERE ${where}
+    GROUP BY query_text
+    ${havingClause}`;
+
+  const countRes = await pool.query(
+    `SELECT count(*)::int AS total,
+            COALESCE(SUM(g.clicks), 0)::bigint AS clicks,
+            COALESCE(SUM(g.impressions), 0)::bigint AS impressions,
+            CASE WHEN SUM(g.impressions) > 0 THEN SUM(g.clicks)::float / SUM(g.impressions) ELSE 0 END AS ctr,
+            CASE WHEN SUM(g.impressions) > 0 THEN SUM(g.position * g.impressions) / SUM(g.impressions) ELSE 0 END AS avg_position
+     FROM (${groupedCte}) g`,
+    params
+  );
+
+  let dataRes;
+  if (unpaginated) {
+    dataRes = await pool.query(`${groupedCte} ORDER BY ${sortCol} ${dir}, query`, params);
+  } else {
+    const dataParams = [...params, safePageSize, offset];
+    dataRes = await pool.query(
+      `${groupedCte} ORDER BY ${sortCol} ${dir}, query LIMIT $${dataParams.length - 1} OFFSET $${dataParams.length}`,
+      dataParams
+    );
+  }
+
+  const meta = await getDatasetMeta(resolvedId);
+  return {
+    hasData: true,
+    datasetId: resolvedId,
+    periodStart: meta.period_start,
+    periodEnd: meta.period_end,
+    periodConfidence: meta.period_confidence,
+    totalCount: countRes.rows[0].total,
+    aggregate: {
+      clicks: countRes.rows[0].clicks,
+      impressions: countRes.rows[0].impressions,
+      ctr: countRes.rows[0].ctr,
+      avgPosition: countRes.rows[0].avg_position
+    },
+    page: safePage,
+    pageSize: safePageSize,
+    results: dataRes.rows.map((r) => ({
+      query: r.query, clicks: r.clicks, impressions: r.impressions, ctr: r.ctr, position: r.position, landingPageCount: r.landing_page_count
+    }))
+  };
 }
 
 // --- Landing Page Explorer ---
@@ -408,7 +533,7 @@ async function listAvailablePeriods() {
 module.exports = {
   resolveDatasetId, getDatasetMeta,
   getOverview, listAvailablePeriods,
-  queryKeywords, getKeywordLandingPages,
+  queryKeywords, getKeywordLandingPages, queryRecentQueries,
   queryLandingPages, getPageKeywords,
   getUrlMatchingReport, getWebsiteIntelligenceUniverse
 };

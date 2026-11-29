@@ -733,12 +733,17 @@
       <h1 style="font-size:20px;">Keyword Explorer</h1>
       <p>Search queries that led to the Melbourne Airport website, from Google Search Console</p>
     </div>
+    <div class="seg" id="siKeywordModeToggle" role="group" aria-label="Keyword data source" style="margin-bottom:16px;">
+      <button class="on" data-kwmode="ytd" type="button">Year-to-date keywords</button>
+      <button data-kwmode="recent" type="button">Recent queries (page-level)</button>
+    </div>
     <div class="empty" id="siKeywordsEmptyNoData" hidden>No Search Console keyword data has been published yet.</div>
     <div id="siKeywordsBody" hidden>
-      <div class="field" style="max-width:360px;margin-bottom:10px;"><label for="siKeywordPeriod">Reporting period (keywords, year-to-date)</label>
+      <div class="field" style="max-width:360px;margin-bottom:10px;"><label for="siKeywordPeriod" id="siKeywordPeriodLabel">Reporting period (keywords, year-to-date)</label>
         <select class="control" id="siKeywordPeriod"></select>
       </div>
       <p style="color:var(--muted);font-size:12px;margin:0 0 12px;" id="siKeywordsPeriodNote"></p>
+      <div class="wi-notice" id="siKeywordDuplicateNote" hidden></div>
       <section class="wi-filters" aria-label="Keyword filters">
         <div class="field search"><label for="siKeywordQuery">Search</label><input class="control" id="siKeywordQuery" placeholder="Search query or phrase" /></div>
         <div class="field"><label for="siMinClicks">Min clicks</label><input class="control" id="siMinClicks" type="number" min="0" /></div>
