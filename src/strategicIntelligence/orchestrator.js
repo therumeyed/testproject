@@ -231,6 +231,18 @@ async function runInvestigation(investigationId) {
   const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
   let toolCallCount = 0;
   let seq = 0;
+  // Server-tool activity (web_fetch) arrives as `server_tool_use` /
+  // `web_fetch_tool_result` content blocks, already resolved within the
+  // same assistant turn -- a structurally different shape from the custom
+  // `tool_use` blocks this.*else* handles, and easy to miss entirely (it
+  // was missed in the first benchmark run: the live-fetched page was
+  // visible to the model in-context, and billed, but never reached the
+  // evidence ledger, so the model correctly noted it had no evidenceId to
+  // cite for it). Logged into the same ledger here so it validates the
+  // same way; notes are handed to the model just before the final report
+  // request rather than via a sliding mid-conversation message, since that
+  // placement is guaranteed valid regardless of what else happened that turn.
+  const serverToolEvidenceNotes = [];
   // The first user message is a cache breakpoint too (alongside the system
   // prompt) -- it never changes once set, so from the second turn onward
   // every request's "system + tool definitions + initial brief" prefix is
@@ -291,6 +303,18 @@ async function runInvestigation(investigationId) {
       await siDb.appendEvent(investigationId, seq, 'assistant_text', { payload: { iteration, text: textBlocks.map((b) => b.text).join('\n') } });
     }
 
+    const serverToolCalls = message.content.filter((b) => b.type === 'server_tool_use');
+    const serverToolResults = message.content.filter((b) => b.type === 'web_fetch_tool_result');
+    for (const resultBlock of serverToolResults) {
+      const call = serverToolCalls.find((c) => c.id === resultBlock.tool_use_id);
+      seq += 2;
+      await siDb.appendEvent(investigationId, seq - 1, 'tool_call', { toolName: call ? call.name : 'web_fetch', payload: { iteration, input: call ? call.input : null } });
+      const evidenceId = await siDb.appendEvent(investigationId, seq, 'tool_result', { toolName: call ? call.name : 'web_fetch', payload: { iteration, result: resultBlock.content } });
+      toolCallCount += 1;
+      const url = call && call.input && call.input.url ? call.input.url : 'a URL';
+      serverToolEvidenceNotes.push(`web_fetch of ${url} -> evidenceId=${evidenceId}`);
+    }
+
     messages.push({ role: 'assistant', content: message.content });
 
     if (message.stop_reason === 'pause_turn') continue; // server-tool continuation
@@ -318,9 +342,12 @@ async function runInvestigation(investigationId) {
   // Final turn: no more tool calls -- ask for the structured report via
   // Structured Outputs (guaranteed schema), referencing the evidenceIds
   // gathered above.
+  const serverToolNote = serverToolEvidenceNotes.length
+    ? `\n\nAny web_fetch (live page) results in this conversation now have evidenceIds, assigned after the fact since they resolve server-side: ${serverToolEvidenceNotes.join('; ')}. Cite these for any claim drawn from a live-fetched page.`
+    : '';
   messages.push({
     role: 'user',
-    content: 'Produce the final structured report now, based strictly on the tool results already gathered in this conversation. Cite evidenceIds for every supporting metric, mention, and website extract. Do not call any more tools.'
+    content: `Produce the final structured report now, based strictly on the tool results already gathered in this conversation. Cite evidenceIds for every supporting metric, mention, and website extract. Do not call any more tools.${serverToolNote}`
   });
 
   const finalResponse = await client.messages.parse({
