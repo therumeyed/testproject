@@ -35,6 +35,10 @@ envVarGroups:
         generateValue: true
       - key: CLIENT_TOKEN
         generateValue: true
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: CLIENT_PASSWORD
+        sync: false
       - key: AIRPORT_INTEL_DATABASE_URL
         sync: false
 

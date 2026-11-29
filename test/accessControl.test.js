@@ -20,6 +20,8 @@ const PORT = process.env.ACCESS_CONTROL_TEST_PORT || 3993;
 const BASE = `http://localhost:${PORT}`;
 const CLIENT_TOKEN = 'test-client-token';
 const ADMIN_TOKEN = 'test-admin-token';
+const CLIENT_PASSWORD = 'test-client-password';
+const SESSION_SECRET = 'test-session-secret';
 
 const CLIENT_ROUTES = [
   '/api/mentions', '/api/analytics', '/api/word-cloud', '/api/trends',
@@ -40,7 +42,9 @@ describe('access control across every tier (DB-backed, real server)', { skip }, 
         AIRPORT_INTEL_DATABASE_URL: TEST_AIRPORT_INTEL_DATABASE_URL,
         PORT: String(PORT),
         CLIENT_TOKEN,
-        ADMIN_TOKEN
+        ADMIN_TOKEN,
+        CLIENT_PASSWORD,
+        SESSION_SECRET
       },
       stdio: 'ignore'
     });
@@ -135,6 +139,52 @@ describe('access control across every tier (DB-backed, real server)', { skip }, 
     assert.equal(resetRes.status, 403);
   });
 
+  test('/auth/login accepts CLIENT_PASSWORD and returns a session token distinct from the password', async () => {
+    const res = await fetch(`${BASE}/auth/login`, { method: 'POST', headers: { Authorization: `Bearer ${CLIENT_PASSWORD}` } });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.role, 'client');
+    assert.ok(body.token, 'expected a session token in the response');
+    assert.notEqual(body.token, CLIENT_PASSWORD, 'the password itself must never be handed back as the token to use');
+  });
+
+  test('/auth/login rejects a wrong password', async () => {
+    const res = await fetch(`${BASE}/auth/login`, { method: 'POST', headers: { Authorization: 'Bearer wrong-password' } });
+    assert.equal(res.status, 403);
+  });
+
+  test('the session token issued for a password sign-in opens every client-tier route', async () => {
+    const loginRes = await fetch(`${BASE}/auth/login`, { method: 'POST', headers: { Authorization: `Bearer ${CLIENT_PASSWORD}` } });
+    const { token: sessionToken } = await loginRes.json();
+    for (const route of CLIENT_ROUTES) {
+      const res = await fetch(`${BASE}${route}`, { headers: { Authorization: `Bearer ${sessionToken}` } });
+      assert.notEqual(res.status, 403, `${route} should not be 403 for a password-derived session token`);
+    }
+  });
+
+  test('a client password-session token never satisfies an admin-tier check', async () => {
+    const loginRes = await fetch(`${BASE}/auth/login`, { method: 'POST', headers: { Authorization: `Bearer ${CLIENT_PASSWORD}` } });
+    const { token: sessionToken } = await loginRes.json();
+    for (const route of ADMIN_ROUTES_GET) {
+      const res = await fetch(`${BASE}${route}`, { headers: { Authorization: `Bearer ${sessionToken}` } });
+      assert.equal(res.status, 403, `${route} must reject a client session token`);
+    }
+  });
+
+  test('CLIENT_PASSWORD itself is never valid as a bearer credential on a data route -- only /auth/login accepts it', async () => {
+    const res = await fetch(`${BASE}/api/mentions`, { headers: { Authorization: `Bearer ${CLIENT_PASSWORD}` } });
+    assert.equal(res.status, 403);
+  });
+
+  test('a tampered session token is rejected', async () => {
+    const loginRes = await fetch(`${BASE}/auth/login`, { method: 'POST', headers: { Authorization: `Bearer ${CLIENT_PASSWORD}` } });
+    const { token: sessionToken } = await loginRes.json();
+    const [payload, sig] = sessionToken.split('.');
+    const flippedSig = sig[0] === 'a' ? `b${sig.slice(1)}` : `a${sig.slice(1)}`;
+    const res = await fetch(`${BASE}/api/mentions`, { headers: { Authorization: `Bearer ${payload}.${flippedSig}` } });
+    assert.equal(res.status, 403);
+  });
+
   test('sign-in attempts are rate-limited', async () => {
     let sawTooMany = false;
     for (let i = 0; i < 15; i++) {
@@ -158,6 +208,8 @@ describe('missing auth configuration fails closed, never open (DB-backed, real s
     const env = { ...process.env, DATABASE_URL: TEST_DATABASE_URL, AIRPORT_INTEL_DATABASE_URL: TEST_AIRPORT_INTEL_DATABASE_URL, PORT: String(NO_TOKEN_PORT) };
     delete env.ADMIN_TOKEN;
     delete env.CLIENT_TOKEN;
+    delete env.CLIENT_PASSWORD;
+    delete env.SESSION_SECRET;
     serverProcess = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], { env, stdio: 'ignore' });
     for (let i = 0; i < 50; i++) {
       try {
@@ -190,5 +242,61 @@ describe('missing auth configuration fails closed, never open (DB-backed, real s
   test('/auth/login rejects everything, never grants a role', async () => {
     const res = await fetch(`${NO_TOKEN_BASE}/auth/login`, { method: 'POST', headers: { Authorization: 'Bearer anything-at-all' } });
     assert.equal(res.status, 403);
+  });
+
+  test('password sign-in is simply inactive without CLIENT_PASSWORD/SESSION_SECRET, not an open door', async () => {
+    const res = await fetch(`${NO_TOKEN_BASE}/auth/login`, { method: 'POST', headers: { Authorization: `Bearer ${CLIENT_PASSWORD}` } });
+    assert.equal(res.status, 403);
+  });
+});
+
+const SESSION_TTL_PORT = process.env.ACCESS_CONTROL_SESSION_TTL_TEST_PORT || 3991;
+const SESSION_TTL_BASE = `http://localhost:${SESSION_TTL_PORT}`;
+
+describe('password session tokens expire (DB-backed, real server)', { skip }, () => {
+  let serverProcess;
+
+  before(async () => {
+    // A tiny TTL (~100ms) so this test can observe real expiry without a
+    // long sleep -- confirms the signed session actually carries and
+    // enforces its own expiry, not just that SESSION_SECRET verification
+    // works at all.
+    const env = {
+      ...process.env,
+      DATABASE_URL: TEST_DATABASE_URL,
+      AIRPORT_INTEL_DATABASE_URL: TEST_AIRPORT_INTEL_DATABASE_URL,
+      PORT: String(SESSION_TTL_PORT),
+      CLIENT_TOKEN,
+      ADMIN_TOKEN,
+      CLIENT_PASSWORD,
+      SESSION_SECRET,
+      SESSION_TTL_HOURS: String(100 / 3600000)
+    };
+    serverProcess = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], { env, stdio: 'ignore' });
+    for (let i = 0; i < 50; i++) {
+      try {
+        const res = await fetch(`${SESSION_TTL_BASE}/health`);
+        if (res.ok) return;
+      } catch {
+        // not up yet
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    throw new Error('server did not come up in time');
+  });
+
+  after(() => serverProcess.kill());
+
+  test('a session token works immediately, then stops working once it expires', async () => {
+    const loginRes = await fetch(`${SESSION_TTL_BASE}/auth/login`, { method: 'POST', headers: { Authorization: `Bearer ${CLIENT_PASSWORD}` } });
+    const { token: sessionToken } = await loginRes.json();
+
+    const freshRes = await fetch(`${SESSION_TTL_BASE}/api/mentions`, { headers: { Authorization: `Bearer ${sessionToken}` } });
+    assert.notEqual(freshRes.status, 403, 'a freshly-issued session token should work');
+
+    await new Promise((r) => setTimeout(r, 400));
+
+    const expiredRes = await fetch(`${SESSION_TTL_BASE}/api/mentions`, { headers: { Authorization: `Bearer ${sessionToken}` } });
+    assert.equal(expiredRes.status, 403, 'the same session token should be rejected once its TTL has passed');
   });
 });

@@ -1,4 +1,5 @@
 require('dotenv').config();
+const crypto = require('crypto');
 const express = require('express');
 const compression = require('compression');
 const rateLimit = require('express-rate-limit');
@@ -41,17 +42,60 @@ app.set('trust proxy', 1);
 app.use(compression());
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
+// How long a password-based sign-in lasts before the client has to type
+// their password again. Overridable (fractional hours allowed) so tests
+// can exercise expiry without a real wait; defaults to a full day.
+const SESSION_TTL_MS = (() => {
+  const hours = Number(process.env.SESSION_TTL_HOURS);
+  return (Number.isFinite(hours) && hours > 0 ? hours : 24) * 60 * 60 * 1000;
+})();
+
+// Minimal signed, short-lived session token -- role + expiry, HMAC-signed
+// with SESSION_SECRET. Exists so a client can sign in with a short,
+// shareable CLIENT_PASSWORD instead of the long random CLIENT_TOKEN: the
+// password is checked once at /auth/login and exchanged for one of these,
+// and only the signed token (never the password, never CLIENT_TOKEN) is
+// what the browser actually sends on every later request. No server-side
+// session store and no new dependency -- just HMAC over a JSON payload,
+// the same trust model this app already uses for its bearer tokens.
+function signSession(role) {
+  const payload = Buffer.from(JSON.stringify({ role, exp: Date.now() + SESSION_TTL_MS })).toString('base64url');
+  const sig = crypto.createHmac('sha256', process.env.SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySession(token) {
+  if (!process.env.SESSION_SECRET) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', process.env.SESSION_SECRET).update(payload).digest('base64url');
+  if (sig.length !== expectedSig.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) return null;
+  let parsed;
+  try { parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')); } catch { return null; }
+  if (!parsed || typeof parsed.exp !== 'number' || Date.now() > parsed.exp) return null;
+  if (parsed.role !== 'client' && parsed.role !== 'admin') return null;
+  return parsed.role;
+}
+
 // Two access tiers, both plain shared bearer tokens checked server-side --
 // the same model this app has always used for ADMIN_TOKEN, just with a
 // second, less-privileged tier added rather than a new auth system. An
 // admin token satisfies a client-tier check too (admin is a superset of
-// client), but a client token never satisfies an admin-tier check.
+// client), but a client token never satisfies an admin-tier check. A
+// signed session token (see above) satisfies whichever tier its own role
+// matches, exactly as if that role's raw token had been sent -- but
+// CLIENT_PASSWORD itself is deliberately NOT accepted here: it's checked
+// only inside /auth/login and immediately exchanged for a session, so it
+// never needs to travel on every subsequent request the way a bearer
+// token does.
 function authRole(req) {
   const token = req.get('Authorization')?.replace(/^Bearer\s+/i, '');
   if (!token) return null;
   if (process.env.ADMIN_TOKEN && token === process.env.ADMIN_TOKEN) return 'admin';
   if (process.env.CLIENT_TOKEN && token === process.env.CLIENT_TOKEN) return 'client';
-  return null;
+  return verifySession(token);
 }
 
 function requireAdmin(req, res, next) {
@@ -84,15 +128,26 @@ const loginLimiter = rateLimit({
 });
 
 // Single sign-in check for the whole app (the client-side gate in front of
-// every tab, not just the admin sections) -- validates whichever tier of
-// token the person entered and tells the frontend which one it was, so it
-// knows whether to also show admin-only controls. Doesn't create a
-// server-side session; same stateless bearer-token model as every other
-// route here, just fronted by a page now instead of only an admin link.
+// every tab, not just the admin sections) -- validates whichever credential
+// the person entered and tells the frontend which role it was, plus the
+// token the frontend should actually use from now on. For a raw
+// ADMIN_TOKEN/CLIENT_TOKEN/session token, that's just the same value they
+// sent (unchanged behaviour). For CLIENT_PASSWORD, it's a newly-issued,
+// short-lived session token -- the password itself is checked right here
+// and then discarded; it's never valid as a bearer credential anywhere else.
 app.post('/auth/login', loginLimiter, (req, res) => {
+  const submitted = req.get('Authorization')?.replace(/^Bearer\s+/i, '');
   const role = authRole(req);
-  if (!role) return res.status(403).json({ error: 'forbidden' });
-  res.json({ ok: true, role });
+  if (role) return res.json({ ok: true, role, token: submitted });
+
+  if (submitted && process.env.CLIENT_PASSWORD && process.env.SESSION_SECRET) {
+    const a = Buffer.from(submitted);
+    const b = Buffer.from(process.env.CLIENT_PASSWORD);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return res.json({ ok: true, role: 'client', token: signSession('client') });
+    }
+  }
+  return res.status(403).json({ error: 'forbidden' });
 });
 
 function melbourneDateString(date) {
@@ -915,6 +970,10 @@ function initSearchIntelligenceSchema() {
 // immediately rather than discovered later as "the app won't let anyone in".
 if (!process.env.ADMIN_TOKEN) console.error('WARNING: ADMIN_TOKEN is not set -- admin sign-in and all /admin routes will reject every request.');
 if (!process.env.CLIENT_TOKEN) console.error('WARNING: CLIENT_TOKEN is not set -- client sign-in and every client-tier API/export route will reject every request.');
+// Both optional -- without them the password sign-in path is simply
+// inactive (fails closed) and CLIENT_TOKEN sign-in keeps working exactly
+// as before. Only worth warning about, not treated as a startup failure.
+if (!process.env.CLIENT_PASSWORD || !process.env.SESSION_SECRET) console.error('NOTE: CLIENT_PASSWORD and/or SESSION_SECRET is not set -- password-based client sign-in is disabled; CLIENT_TOKEN sign-in still works.');
 
 Promise.all([initSchemaWithRetry(), initAirportSearchSchema(), initSearchIntelligenceSchema()])
   .then(() => {

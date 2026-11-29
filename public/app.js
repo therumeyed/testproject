@@ -2439,11 +2439,15 @@ function startApp() {
 
 async function authSignIn() {
   const input = document.getElementById('authTokenInput');
-  const token = input.value.trim();
-  if (!token) return;
-  const res = await fetch('/auth/login', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
-  if (!res.ok) { showAuthGate('That token was rejected. Please check it and try again.'); return; }
-  const { role } = await res.json();
+  const entered = input.value.trim();
+  if (!entered) return;
+  const res = await fetch('/auth/login', { method: 'POST', headers: { Authorization: `Bearer ${entered}` } });
+  if (!res.ok) { showAuthGate('That access token or password was rejected. Please check it and try again.'); return; }
+  // The server may hand back a different value to use from here on (a
+  // short-lived session token, if `entered` was a CLIENT_PASSWORD) rather
+  // than just echoing what was typed -- always store whatever it returns,
+  // never `entered` itself.
+  const { role, token } = await res.json();
   state.accessToken = token;
   state.accessRole = role;
   sessionStorage.setItem('accessToken', token);
