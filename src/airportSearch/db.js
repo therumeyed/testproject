@@ -512,13 +512,37 @@ async function getCrawlUrlUniverse(crawlId) {
 // routes that call this), so it's checked against a fixed allowlist of
 // the three schemas that actually live in this database, rather than
 // interpolated directly.
+//
+// IMPORTANT, learned the hard way against production: this buffers every
+// row of every table in the schema in memory at once before responding,
+// which is fine for airport_search's and strategic_intelligence's row
+// counts (thousands) but OOM-crashed the whole (single-instance, starter-
+// plan) server when first tried against search_intelligence, whose GSC
+// tables hold hundreds of thousands of rows. A per-table row-count check
+// now runs first and refuses (rather than attempting and crashing) any
+// table over MAX_EXPORT_ROWS -- the existing per-dataset CSV export routes
+// (/api/search-intelligence/*/export?unpaginated=true) are the safe path
+// for those larger datasets; they stream a flat CSV rather than building
+// nested JSON row objects for every column of every row at once.
 const EXPORTABLE_SCHEMAS = ['airport_search', 'search_intelligence', 'strategic_intelligence'];
+const MAX_EXPORT_ROWS = 20000;
 async function exportAllTables(schema = 'airport_search') {
   if (!EXPORTABLE_SCHEMAS.includes(schema)) throw new Error(`unknown schema: ${schema}`);
   const { rows: tables } = await pool.query(
     `SELECT table_name FROM information_schema.tables WHERE table_schema = $1 ORDER BY table_name`,
     [schema]
   );
+  const counts = await Promise.all(tables.map(({ table_name }) =>
+    pool.query(`SELECT count(*)::bigint AS n FROM "${schema}"."${table_name}"`).then((r) => ({ table_name, n: Number(r.rows[0].n) }))
+  ));
+  const tooLarge = counts.filter((c) => c.n > MAX_EXPORT_ROWS);
+  if (tooLarge.length) {
+    throw new Error(
+      `refusing to export schema "${schema}": ${tooLarge.map((c) => `${c.table_name} (${c.n} rows)`).join(', ')} ` +
+      `exceed the ${MAX_EXPORT_ROWS}-row safety cap for this in-memory export (loading all of them at once previously OOM-crashed the server). ` +
+      `Use the per-dataset CSV export routes for large Search Intelligence tables instead.`
+    );
+  }
   const dump = {};
   for (const { table_name } of tables) {
     const { rows } = await pool.query(`SELECT * FROM "${schema}"."${table_name}" ORDER BY 1`);

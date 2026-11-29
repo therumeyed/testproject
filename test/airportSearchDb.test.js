@@ -297,4 +297,32 @@ describe('airport_search crawl generations (DB-backed)', { skip }, () => {
     assert.equal(asset.hasMetadata, true);
     assert.equal(asset.title, null); // no content and no metadata title -- genuinely unavailable
   });
+
+  test('exportAllTables returns every table of a modest-size schema as plain JSON', async () => {
+    await stagePublishedCrawl({ pages: [{ url: 'https://example.com/export-me', title: 'T', headings: '', bodyText: 'x' }] });
+    const dump = await db.exportAllTables('airport_search');
+    assert.ok(Array.isArray(dump.crawls) && dump.crawls.length >= 1);
+    assert.ok(Array.isArray(dump.pages) && dump.pages.some((p) => p.url === 'https://example.com/export-me'));
+  });
+
+  // This guards against a real incident: exportAllTables unconditionally
+  // loaded every row of every table into memory before responding, which
+  // OOM-crashed the production server the first time it was tried against
+  // a schema with hundreds of thousands of rows (search_intelligence's GSC
+  // tables). It must now refuse rather than attempt that, for ANY schema
+  // whose table grows past the safety cap -- proven here against
+  // airport_search.pages with a cheap bulk insert, standing in for a large
+  // real-world table.
+  test('exportAllTables refuses (rather than attempting and OOMing) a table over the row-count safety cap', async () => {
+    const crawlId = await db.stageCrawl({ site: 'melbourneairport.com.au', crawlDate: '2026-11-27', filename: 'big.zip' });
+    await db.pool.query(
+      `INSERT INTO airport_search.pages (crawl_id, url, body_text)
+       SELECT $1, 'https://example.com/p' || g, 'x' FROM generate_series(1, 20001) g`,
+      [crawlId]
+    );
+    await assert.rejects(
+      () => db.exportAllTables('airport_search'),
+      /pages \(20001 rows\) exceed the 20000-row safety cap/
+    );
+  });
 });
