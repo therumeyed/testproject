@@ -32,13 +32,45 @@ const app = express();
 app.use(compression());
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
-function requireAdmin(req, res, next) {
+// Two access tiers, both plain shared bearer tokens checked server-side --
+// the same model this app has always used for ADMIN_TOKEN, just with a
+// second, less-privileged tier added rather than a new auth system. An
+// admin token satisfies a client-tier check too (admin is a superset of
+// client), but a client token never satisfies an admin-tier check.
+function authRole(req) {
   const token = req.get('Authorization')?.replace(/^Bearer\s+/i, '');
-  if (!process.env.ADMIN_TOKEN || token !== process.env.ADMIN_TOKEN) {
-    return res.status(403).json({ error: 'forbidden' });
-  }
+  if (!token) return null;
+  if (process.env.ADMIN_TOKEN && token === process.env.ADMIN_TOKEN) return 'admin';
+  if (process.env.CLIENT_TOKEN && token === process.env.CLIENT_TOKEN) return 'client';
+  return null;
+}
+
+function requireAdmin(req, res, next) {
+  if (authRole(req) !== 'admin') return res.status(403).json({ error: 'forbidden' });
   next();
 }
+
+// Gates every data-bearing API/export route -- GSC data and website/mentions
+// intelligence are commercially sensitive and must not be reachable without
+// at least a client token, even read-only. An admin token passes this too.
+function requireClient(req, res, next) {
+  const role = authRole(req);
+  if (!role) return res.status(403).json({ error: 'forbidden' });
+  req.authRole = role;
+  next();
+}
+
+// Single sign-in check for the whole app (the client-side gate in front of
+// every tab, not just the admin sections) -- validates whichever tier of
+// token the person entered and tells the frontend which one it was, so it
+// knows whether to also show admin-only controls. Doesn't create a
+// server-side session; same stateless bearer-token model as every other
+// route here, just fronted by a page now instead of only an admin link.
+app.post('/auth/login', (req, res) => {
+  const role = authRole(req);
+  if (!role) return res.status(403).json({ error: 'forbidden' });
+  res.json({ ok: true, role });
+});
 
 function melbourneDateString(date) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Australia/Melbourne' }).format(date);
@@ -88,7 +120,7 @@ app.get('/health', (req, res) => res.json({ ok: true }));
 // here (a few thousand pages) rather than left fully open-ended.
 const MAX_SEARCH_LIMIT = 10000;
 
-app.get('/api/airport-search/search', async (req, res) => {
+app.get('/api/airport-search/search', requireClient, async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   const q = (req.query.q || '').trim();
   const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), MAX_SEARCH_LIMIT);
@@ -106,14 +138,6 @@ app.get('/api/airport-search/search', async (req, res) => {
     res.status(502).json({ ok: false, error: err.message });
   }
 });
-
-// Admin token check, used by the browser-based sign-in form on the Upload
-// Crawl page -- confirms the token the person typed actually works before
-// the page stores it (in memory for the tab) and starts sending it as the
-// Bearer header on every admin call below. Doesn't create a server-side
-// session; the same bearer-token model as every other /admin route in this
-// app, just with a UI in front of it now.
-app.post('/admin/airport-search/login', requireAdmin, (req, res) => res.json({ ok: true }));
 
 // Stages a new crawl generation for review -- never touches the currently
 // published crawl, which stays fully searchable throughout. Raw ZIP body
@@ -193,7 +217,7 @@ async function getPublishedCrawlUniverse() {
 // depth" means here, and why nothing in this tree is an inferred internal
 // link). `directories` is the same tree flattened to directory nodes only,
 // for the directory-size/table views and directory search/filtering.
-app.get('/api/airport-search/architecture', async (req, res) => {
+app.get('/api/airport-search/architecture', requireClient, async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   const found = await getPublishedCrawlUniverse();
   if (!found) return res.json({ ok: true, hasPublishedCrawl: false });
@@ -214,7 +238,7 @@ app.get('/api/airport-search/architecture', async (req, res) => {
 
 // CSV of every URL within a selected directory (and its descendants) --
 // `dir` defaults to the root, i.e. every crawled URL in the given mode.
-app.get('/api/airport-search/architecture/export', async (req, res) => {
+app.get('/api/airport-search/architecture/export', requireClient, async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   const found = await getPublishedCrawlUniverse();
   if (!found) return res.status(400).json({ error: 'no published crawl to export from' });
@@ -234,7 +258,7 @@ app.get('/api/airport-search/architecture/export', async (req, res) => {
 // Searchable/sortable/filterable table over the same URL universe as
 // Website Architecture -- see src/airportSearch/contentInventory.js for the
 // exact column set and "missing metadata stays null, never estimated" rule.
-app.get('/api/airport-search/inventory', async (req, res) => {
+app.get('/api/airport-search/inventory', requireClient, async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   const found = await getPublishedCrawlUniverse();
   if (!found) return res.json({ ok: true, hasPublishedCrawl: false, totalCount: 0, results: [] });
@@ -269,7 +293,7 @@ app.get('/api/airport-search/inventory', async (req, res) => {
 
 // Same filters as /inventory, no pagination -- every matching row, not
 // just the current page, per "CSV export of all filtered results".
-app.get('/api/airport-search/inventory/export', async (req, res) => {
+app.get('/api/airport-search/inventory/export', requireClient, async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   const found = await getPublishedCrawlUniverse();
   if (!found) return res.status(400).json({ error: 'no published crawl to export from' });
@@ -291,7 +315,7 @@ app.get('/api/airport-search/inventory/export', async (req, res) => {
   res.send(lines.join('\n'));
 });
 
-app.get('/api/mentions', async (req, res) => {
+app.get('/api/mentions', requireClient, async (req, res) => {
   const filters = parseFilters(req.query);
   const { where, params } = buildWhere(filters, filters.from, filters.to);
 
@@ -327,7 +351,7 @@ app.get('/api/mentions', async (req, res) => {
 // higher-volume than genuine customer reviews and drowns the word counts in
 // generic industry vocabulary (airlines, aviation, qantas, boeing, runway)
 // rather than the sentiment-carrying words this panel exists to surface.
-app.get('/api/word-cloud', async (req, res) => {
+app.get('/api/word-cloud', requireClient, async (req, res) => {
   const filters = parseFilters(req.query);
   const { where, params } = buildWhere(filters, filters.from, filters.to);
   const textRes = await pool.query(
@@ -352,7 +376,7 @@ const MASSIVE_GROWTH_PCT = 1000;
 // timestamp -- never an empty result just because the most recent attempt
 // failed; `stale: true` flags that case so the UI can note it quietly
 // without hiding the still-valid data underneath.
-app.get('/api/trends', async (req, res) => {
+app.get('/api/trends', requireClient, async (req, res) => {
   const [dailyObs, weeklyObs, dailyRelated, dailyStatus, weeklyStatus] = await Promise.all([
     getTrendObservations(SERIES.DAILY_INTEREST, KEYWORD_GROUP),
     getTrendObservations(SERIES.WEEKLY_INTEREST, KEYWORD_GROUP),
@@ -422,7 +446,7 @@ app.get('/api/trends', async (req, res) => {
 // Powers every KPI card, the trend chart, and the category bars from one
 // consistent, server-side-filtered dataset -- never derived by filtering
 // only the visible page of table results.
-app.get('/api/analytics', async (req, res) => {
+app.get('/api/analytics', requireClient, async (req, res) => {
   const filters = parseFilters(req.query);
   const { where, params } = buildWhere(filters, filters.from, filters.to);
   const prev = previousPeriod(filters.from, filters.to);
@@ -738,19 +762,28 @@ app.patch('/admin/gsc/datasets/:id/period', requireAdmin, express.json(), async 
   res.json({ ok: true });
 });
 
-app.get('/api/search-intelligence/overview', async (req, res) => {
+app.get('/api/search-intelligence/overview', requireClient, async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   const data = await searchIntelQuery.getOverview({ datasetId: req.query.datasetId, from: req.query.from, to: req.query.to });
   res.json({ ok: true, ...data });
 });
 
-app.get('/api/search-intelligence/keywords', async (req, res) => {
+// Every published dataset of every type -- powers the reporting-period
+// selector on each Search Intelligence pane, independent of which pane
+// (if any) has already loaded.
+app.get('/api/search-intelligence/datasets', requireClient, async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  const datasets = await searchIntelQuery.listAvailablePeriods();
+  res.json({ ok: true, datasets });
+});
+
+app.get('/api/search-intelligence/keywords', requireClient, async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   const data = await searchIntelQuery.queryKeywords(parseKeywordQuery(req.query));
   res.json({ ok: true, ...data });
 });
 
-app.get('/api/search-intelligence/keywords/export', async (req, res) => {
+app.get('/api/search-intelligence/keywords/export', requireClient, async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   const data = await searchIntelQuery.queryKeywords({ ...parseKeywordQuery(req.query), unpaginated: true });
   const cols = ['query', 'clicks', 'impressions', 'ctr', 'position', 'landingPageCount'];
@@ -760,7 +793,7 @@ app.get('/api/search-intelligence/keywords/export', async (req, res) => {
   res.send(lines.join('\n'));
 });
 
-app.get('/api/search-intelligence/keyword-pages', async (req, res) => {
+app.get('/api/search-intelligence/keyword-pages', requireClient, async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   if (!req.query.query) return res.status(400).json({ error: 'query parameter "query" is required' });
   const data = await searchIntelQuery.getKeywordLandingPages(req.query.query, { datasetId: req.query.datasetId });
@@ -769,7 +802,8 @@ app.get('/api/search-intelligence/keyword-pages', async (req, res) => {
 
 function parseKeywordQuery(q) {
   return {
-    datasetId: q.datasetId, q: q.q, sortBy: q.sortBy, sortDir: q.sortDir, page: q.page, pageSize: q.pageSize,
+    datasetId: q.datasetId, q: q.q, qExact: q.qExact === 'true', exclude: q.exclude,
+    sortBy: q.sortBy, sortDir: q.sortDir, page: q.page, pageSize: q.pageSize,
     minClicks: numOrUndef(q.minClicks), maxClicks: numOrUndef(q.maxClicks),
     minImpressions: numOrUndef(q.minImpressions), maxImpressions: numOrUndef(q.maxImpressions),
     minCtr: numOrUndef(q.minCtr), maxCtr: numOrUndef(q.maxCtr),
@@ -781,13 +815,13 @@ function parsePageQuery(q) {
 }
 function numOrUndef(v) { return v === undefined || v === '' ? undefined : Number(v); }
 
-app.get('/api/search-intelligence/pages', async (req, res) => {
+app.get('/api/search-intelligence/pages', requireClient, async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   const data = await searchIntelQuery.queryLandingPages(parsePageQuery(req.query));
   res.json({ ok: true, ...data });
 });
 
-app.get('/api/search-intelligence/pages/export', async (req, res) => {
+app.get('/api/search-intelligence/pages/export', requireClient, async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   const data = await searchIntelQuery.queryLandingPages({ ...parsePageQuery(req.query), unpaginated: true });
   const cols = ['url', 'websiteTitle', 'clicks', 'impressions', 'ctr', 'position', 'queryCount', 'matchStatus'];
@@ -797,14 +831,14 @@ app.get('/api/search-intelligence/pages/export', async (req, res) => {
   res.send(lines.join('\n'));
 });
 
-app.get('/api/search-intelligence/page-queries', async (req, res) => {
+app.get('/api/search-intelligence/page-queries', requireClient, async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   if (!req.query.normalizedUrl) return res.status(400).json({ error: 'query parameter "normalizedUrl" is required' });
   const data = await searchIntelQuery.getPageKeywords(req.query.normalizedUrl, { datasetId: req.query.datasetId });
   res.json({ ok: true, ...data });
 });
 
-app.get('/api/search-intelligence/url-matching-report', async (req, res) => {
+app.get('/api/search-intelligence/url-matching-report', requireClient, async (req, res) => {
   if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
   const data = await searchIntelQuery.getUrlMatchingReport({ datasetId: req.query.datasetId });
   res.json({ ok: true, ...data });

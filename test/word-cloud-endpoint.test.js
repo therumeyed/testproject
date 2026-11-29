@@ -16,6 +16,8 @@ const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const skip = !TEST_DATABASE_URL ? 'set TEST_DATABASE_URL to a scratch database to run this suite' : false;
 const PORT = process.env.WORD_CLOUD_TEST_PORT || 3996;
 const BASE = `http://localhost:${PORT}`;
+const CLIENT_TOKEN = 'test-client-token';
+const authHeaders = { Authorization: `Bearer ${CLIENT_TOKEN}` };
 
 describe('GET /api/word-cloud (DB-backed, real server)', { skip }, () => {
   let serverProcess;
@@ -26,7 +28,7 @@ describe('GET /api/word-cloud (DB-backed, real server)', { skip }, () => {
     pool = new Pool({ connectionString: TEST_DATABASE_URL });
 
     serverProcess = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], {
-      env: { ...process.env, DATABASE_URL: TEST_DATABASE_URL, PORT: String(PORT) },
+      env: { ...process.env, DATABASE_URL: TEST_DATABASE_URL, PORT: String(PORT), CLIENT_TOKEN },
       stdio: 'ignore'
     });
     for (let i = 0; i < 50; i++) {
@@ -57,7 +59,7 @@ describe('GET /api/word-cloud (DB-backed, real server)', { skip }, () => {
   });
 
   test('returns word frequencies excluding domain/generic stopwords, from only the positive/negative mentions', async () => {
-    const data = await (await fetch(`${BASE}/api/word-cloud`)).json();
+    const data = await (await fetch(`${BASE}/api/word-cloud`, { headers: authHeaders })).json();
     assert.equal(data.total, 3, 'the neutral wc4 mention must be excluded from the corpus entirely');
     const words = data.words.map((w) => w.word);
     assert.ok(words.includes('confusing'));
@@ -74,7 +76,7 @@ describe('GET /api/word-cloud (DB-backed, real server)', { skip }, () => {
   });
 
   test('respects the same category filter as /api/mentions and /api/analytics', async () => {
-    const data = await (await fetch(`${BASE}/api/word-cloud?category=parking`)).json();
+    const data = await (await fetch(`${BASE}/api/word-cloud?category=parking`, { headers: authHeaders })).json();
     assert.equal(data.total, 1);
     const words = data.words.map((w) => w.word);
     assert.ok(words.includes('expensive'));

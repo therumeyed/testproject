@@ -45,6 +45,20 @@ describe('matchUrl', () => {
   ];
   const index = buildUrlIndex(universe);
 
+  test('when several crawled URLs collapse to the same normalized address, carries the record with real title/content rather than whichever came first', () => {
+    // Mirrors a real crawl: an http redirect stub with no title or content,
+    // seen before the actual www/https indexable page in the universe array.
+    const collidingUniverse = [
+      { url: 'http://www.example.com/parking-transport', canonicalUrl: null, title: null, hasContent: false, indexability: 'Non-Indexable' },
+      { url: 'https://example.com/parking-transport', canonicalUrl: 'https://www.example.com/parking-transport', title: 'Parking & Transport', hasContent: true, indexability: 'Non-Indexable' },
+      { url: 'https://www.example.com/parking-transport', canonicalUrl: 'https://www.example.com/parking-transport', title: 'Parking & Transport', hasContent: true, indexability: 'Indexable' }
+    ];
+    const collidingIndex = buildUrlIndex(collidingUniverse);
+    const result = matchUrl('https://www.example.com/parking-transport', collidingIndex);
+    assert.equal(result.status, 'exact');
+    assert.equal(result.matchedRecord.title, 'Parking & Transport');
+  });
+
   test('exact: a GSC URL whose normalized form matches a crawled URL directly', () => {
     const result = matchUrl('https://www.example.com/parking/', index);
     assert.equal(result.status, 'exact');

@@ -94,13 +94,20 @@ function buildMetricFilters(params, filters) {
 
 const KEYWORD_SORT_COLUMNS = { query: 'query_text', clicks: 'clicks', impressions: 'impressions', ctr: 'ctr', position: 'avg_position' };
 
-async function queryKeywords({ datasetId, q, sortBy, sortDir, page = 1, pageSize = 50, unpaginated = false, ...filters } = {}) {
+async function queryKeywords({ datasetId, q, qExact, exclude, sortBy, sortDir, page = 1, pageSize = 50, unpaginated = false, ...filters } = {}) {
   const resolvedId = await resolveDatasetId('queries', datasetId);
   if (!resolvedId) return { hasData: false };
 
   const params = [resolvedId];
   const conditions = ['dataset_id = $1'];
-  if (q) { params.push(`%${q}%`); conditions.push(`query_text ILIKE $${params.length}`); }
+  if (q) {
+    params.push(qExact ? q : `%${q}%`);
+    conditions.push(`query_text ILIKE $${params.length}`);
+  }
+  for (const term of parseExcludeTerms(exclude)) {
+    params.push(`%${term}%`);
+    conditions.push(`query_text NOT ILIKE $${params.length}`);
+  }
   conditions.push(...buildMetricFilters(params, filters));
   const where = conditions.join(' AND ');
 
@@ -110,7 +117,19 @@ async function queryKeywords({ datasetId, q, sortBy, sortDir, page = 1, pageSize
   const safePageSize = Math.min(Math.max(Number(pageSize) || 50, 1), 500);
   const offset = (safePage - 1) * safePageSize;
 
-  const countRes = await pool.query(`SELECT count(*)::int AS total FROM search_intelligence.gsc_query_performance WHERE ${where}`, params);
+  // One query covers both the result count and the filtered set's own
+  // totals -- clicks/impressions summed, CTR recomputed from those sums
+  // (never averaged), average position impression-weighted -- so the
+  // aggregate always matches exactly what the table below it is showing.
+  const countRes = await pool.query(
+    `SELECT count(*)::int AS total,
+            COALESCE(SUM(clicks), 0)::bigint AS clicks,
+            COALESCE(SUM(impressions), 0)::bigint AS impressions,
+            CASE WHEN SUM(impressions) > 0 THEN SUM(clicks)::float / SUM(impressions) ELSE 0 END AS ctr,
+            CASE WHEN SUM(impressions) > 0 THEN SUM(avg_position * impressions) / SUM(impressions) ELSE 0 END AS avg_position
+     FROM search_intelligence.gsc_query_performance WHERE ${where}`,
+    params
+  );
 
   // Exports need every filtered row, not just one UI page; the 500-row cap
   // above exists only to stop an accidental huge pageSize from a normal
@@ -162,10 +181,22 @@ async function queryKeywords({ datasetId, q, sortBy, sortDir, page = 1, pageSize
     periodEnd: (await getDatasetMeta(resolvedId)).period_end,
     queryPageDataset: qpMeta ? { id: qpMeta.id, periodStart: qpMeta.period_start, periodEnd: qpMeta.period_end } : null,
     totalCount: countRes.rows[0].total,
+    aggregate: {
+      clicks: countRes.rows[0].clicks,
+      impressions: countRes.rows[0].impressions,
+      ctr: countRes.rows[0].ctr,
+      avgPosition: countRes.rows[0].avg_position
+    },
     page: safePage,
     pageSize: safePageSize,
     results: dataRes.rows.map((r) => ({ ...r, landingPageCount: pageCounts.has(r.query) ? pageCounts.get(r.query) : null }))
   };
+}
+
+function parseExcludeTerms(exclude) {
+  if (!exclude) return [];
+  const raw = Array.isArray(exclude) ? exclude : String(exclude).split(',');
+  return raw.map((t) => t.trim()).filter(Boolean);
 }
 
 async function getKeywordLandingPages(query, { datasetId } = {}) {
@@ -175,7 +206,7 @@ async function getKeywordLandingPages(query, { datasetId } = {}) {
   const { rows } = await pool.query(
     `SELECT page_url, normalized_url, clicks, impressions, ctr, avg_position AS position
      FROM search_intelligence.gsc_query_page_performance
-     WHERE dataset_id = $1 AND query_text = $2
+     WHERE dataset_id = $1 AND LOWER(query_text) = LOWER($2)
      ORDER BY clicks DESC`,
     [resolvedId, query]
   );
@@ -185,16 +216,23 @@ async function getKeywordLandingPages(query, { datasetId } = {}) {
 // --- Landing Page Explorer ---
 const PAGE_SORT_COLUMNS = { url: 'page_url', clicks: 'clicks', impressions: 'impressions', ctr: 'ctr', position: 'avg_position' };
 
-async function queryLandingPages({ datasetId, q, directory, sortBy, sortDir, page = 1, pageSize = 50, unpaginated = false, ...filters } = {}) {
+async function queryLandingPages({ datasetId, q, qExact, exclude, directory, sortBy, sortDir, page = 1, pageSize = 50, unpaginated = false, ...filters } = {}) {
   const resolvedId = await resolveDatasetId('pages', datasetId);
   if (!resolvedId) return { hasData: false };
 
   const params = [resolvedId];
   const conditions = ['dataset_id = $1'];
-  if (q) { params.push(`%${q}%`); conditions.push(`page_url ILIKE $${params.length}`); }
+  if (q) {
+    params.push(qExact ? q : `%${q}%`);
+    conditions.push(`page_url ILIKE $${params.length}`);
+  }
   if (directory) {
     params.push(`%${directory}%`);
     conditions.push(`normalized_url ILIKE $${params.length}`);
+  }
+  for (const term of parseExcludeTerms(exclude)) {
+    params.push(`%${term}%`);
+    conditions.push(`page_url NOT ILIKE $${params.length}`);
   }
   conditions.push(...buildMetricFilters(params, filters));
   const where = conditions.join(' AND ');
@@ -205,7 +243,15 @@ async function queryLandingPages({ datasetId, q, directory, sortBy, sortDir, pag
   const safePageSize = Math.min(Math.max(Number(pageSize) || 50, 1), 500);
   const offset = (safePage - 1) * safePageSize;
 
-  const countRes = await pool.query(`SELECT count(*)::int AS total FROM search_intelligence.gsc_page_performance WHERE ${where}`, params);
+  const countRes = await pool.query(
+    `SELECT count(*)::int AS total,
+            COALESCE(SUM(clicks), 0)::bigint AS clicks,
+            COALESCE(SUM(impressions), 0)::bigint AS impressions,
+            CASE WHEN SUM(impressions) > 0 THEN SUM(clicks)::float / SUM(impressions) ELSE 0 END AS ctr,
+            CASE WHEN SUM(impressions) > 0 THEN SUM(avg_position * impressions) / SUM(impressions) ELSE 0 END AS avg_position
+     FROM search_intelligence.gsc_page_performance WHERE ${where}`,
+    params
+  );
 
   // Exports need every filtered row, not just one UI page; the 500-row cap
   // above exists only to stop an accidental huge pageSize from a normal
@@ -270,6 +316,12 @@ async function queryLandingPages({ datasetId, q, directory, sortBy, sortDir, pag
     periodEnd: meta.period_end,
     queryPageDataset: qpMeta ? { id: qpMeta.id, periodStart: qpMeta.period_start, periodEnd: qpMeta.period_end } : null,
     totalCount: countRes.rows[0].total,
+    aggregate: {
+      clicks: countRes.rows[0].clicks,
+      impressions: countRes.rows[0].impressions,
+      ctr: countRes.rows[0].ctr,
+      avgPosition: countRes.rows[0].avg_position
+    },
     page: safePage,
     pageSize: safePageSize,
     results
@@ -337,9 +389,25 @@ async function getUrlMatchingReport({ datasetId } = {}) {
   };
 }
 
+// Every published dataset of every type, for the reporting-period selector
+// on each explorer pane -- the same shape getOverview already builds for
+// its own dataset-coverage table, exposed on its own so Keyword Explorer
+// and Landing Page Explorer can populate their period dropdowns without
+// waiting on an Overview load first.
+async function listAvailablePeriods() {
+  const result = {};
+  for (const type of db.DATASET_TYPES) {
+    const published = await db.listPublishedDatasets(type);
+    result[type] = published
+      .map((d) => ({ id: d.id, periodStart: d.period_start, periodEnd: d.period_end, periodConfidence: d.period_confidence, rowCount: d.row_count }))
+      .sort((a, b) => (a.periodEnd < b.periodEnd ? 1 : -1));
+  }
+  return result;
+}
+
 module.exports = {
   resolveDatasetId, getDatasetMeta,
-  getOverview,
+  getOverview, listAvailablePeriods,
   queryKeywords, getKeywordLandingPages,
   queryLandingPages, getPageKeywords,
   getUrlMatchingReport, getWebsiteIntelligenceUniverse

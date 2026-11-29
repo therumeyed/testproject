@@ -9,6 +9,13 @@
   :root{--navy:#071d49;--blue:#1467e8;--sky:#eaf3ff;--ink:#162033;--muted:#68758a;--line:#dfe5ee;--bg:#f4f7fb;--card:#fff;--green:#14804a;--red:#c43d3d;--amber:#a96408;--purple:#7257d5;--radius:14px}
   *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.4 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
   [hidden]{display:none!important}
+  .auth-gate{position:fixed;inset:0;background:var(--navy);display:flex;align-items:center;justify-content:center;z-index:1000;padding:20px}
+  .auth-card{background:#fff;border-radius:var(--radius);padding:34px 30px;width:100%;max-width:360px;text-align:center;box-shadow:0 12px 40px rgba(7,29,73,.3)}
+  .auth-card .brandmark{width:40px;height:40px;border-radius:10px;background:var(--navy);color:#fff;display:grid;place-items:center;margin:0 auto 16px;font-weight:750;font-size:15px}
+  .auth-card h1{font-size:18px;margin:0 0 6px}
+  .auth-card p{color:var(--muted);font-size:12.5px;margin:0 0 18px}
+  .auth-card input{width:100%;height:40px;border:1px solid var(--line);border-radius:8px;padding:0 12px;margin-bottom:12px;font:inherit}
+  .auth-card .error{color:var(--red);font-size:12px;margin-top:10px;text-align:left}
   button,select,input{font:inherit}
   a{color:inherit}
   .shell{display:grid;grid-template-columns:228px 1fr;min-height:100vh}
@@ -257,7 +264,17 @@
 </style>
 </head>
 <body>
-<div class="producttabs">
+<div class="auth-gate" id="authGate">
+  <div class="auth-card">
+    <div class="brandmark">MA</div>
+    <h1>Melair Assistant</h1>
+    <p>Enter your access token to continue.</p>
+    <input id="authTokenInput" type="password" placeholder="Access token" autocomplete="off" />
+    <button class="btn primary" id="authSignInBtn" type="button" style="width:100%">Sign in</button>
+    <div class="error" id="authSignInError" hidden></div>
+  </div>
+</div>
+<div class="producttabs" id="productTabs" hidden>
   <div class="productbrand">
     <div class="brandmark">MA</div>
     <div class="names"><strong>Melair Assistant</strong><small>Melbourne Airport Intelligence Tool</small></div>
@@ -268,7 +285,7 @@
     <button class="ptab" data-tab="search-intelligence" type="button" role="tab">Search Intelligence</button>
   </div>
 </div>
-<div class="shell" id="mentionsTab">
+<div class="shell" id="mentionsTab" hidden>
   <aside class="sidebar">
     <div class="brand"><div class="brandmark">BA</div><span>Brand Assistant</span></div>
     <div class="client"><small>Tracking workspace</small><strong>Melbourne Airport</strong></div>
@@ -676,6 +693,9 @@
     </div>
     <div class="empty" id="siEmptyNoData" hidden>No Search Console data has been published yet.</div>
     <div id="siOverviewBody" hidden>
+      <div class="field" style="max-width:360px;margin-bottom:14px;"><label for="siOverviewPeriod">Reporting period (daily site performance)</label>
+        <select class="control" id="siOverviewPeriod"></select>
+      </div>
       <section class="wa-stats" aria-label="Search performance stats">
         <article class="card kpi"><div class="label">Total clicks</div><div class="value" id="siTotalClicks">–</div></article>
         <article class="card kpi"><div class="label">Total impressions</div><div class="value" id="siTotalImpressions">–</div></article>
@@ -715,15 +735,29 @@
     </div>
     <div class="empty" id="siKeywordsEmptyNoData" hidden>No Search Console keyword data has been published yet.</div>
     <div id="siKeywordsBody" hidden>
+      <div class="field" style="max-width:360px;margin-bottom:10px;"><label for="siKeywordPeriod">Reporting period (keywords, year-to-date)</label>
+        <select class="control" id="siKeywordPeriod"></select>
+      </div>
       <p style="color:var(--muted);font-size:12px;margin:0 0 12px;" id="siKeywordsPeriodNote"></p>
       <section class="wi-filters" aria-label="Keyword filters">
         <div class="field search"><label for="siKeywordQuery">Search</label><input class="control" id="siKeywordQuery" placeholder="Search query or phrase" /></div>
         <div class="field"><label for="siMinClicks">Min clicks</label><input class="control" id="siMinClicks" type="number" min="0" /></div>
         <div class="field"><label for="siMinImpressions">Min impressions</label><input class="control" id="siMinImpressions" type="number" min="0" /></div>
         <div class="field"><label for="siMinCtr">Min CTR %</label><input class="control" id="siMinCtr" type="number" min="0" max="100" /></div>
+        <div class="field"><label for="siMaxCtr">Max CTR %</label><input class="control" id="siMaxCtr" type="number" min="0" max="100" /></div>
+        <div class="field"><label for="siMinPosition">Min position</label><input class="control" id="siMinPosition" type="number" min="0" /></div>
         <div class="field"><label for="siMaxPosition">Max position</label><input class="control" id="siMaxPosition" type="number" min="0" /></div>
+        <div class="field"><label for="siExcludeKeywords">Exclude keywords (comma-separated)</label><input class="control" id="siExcludeKeywords" placeholder="e.g. parking, taxi" /></div>
+        <div class="field" style="align-self:end;padding-bottom:9px;"><label style="display:flex;align-items:center;gap:6px;font-weight:600;font-size:12px;color:var(--ink);"><input type="checkbox" id="siExactPhrase" style="width:auto;" /> Exact phrase match</label></div>
         <button class="clear" id="siKeywordClearBtn" type="button">Clear</button>
       </section>
+      <section class="wa-stats" aria-label="Filtered keyword totals" style="margin-bottom:14px;">
+        <article class="card kpi"><div class="label">Clicks (filtered)</div><div class="value" id="siKeywordAggClicks">–</div></article>
+        <article class="card kpi"><div class="label">Impressions (filtered)</div><div class="value" id="siKeywordAggImpressions">–</div></article>
+        <article class="card kpi"><div class="label">CTR (filtered)</div><div class="value" id="siKeywordAggCtr">–</div></article>
+        <article class="card kpi"><div class="label">Avg. position (filtered, weighted)</div><div class="value" id="siKeywordAggPosition">–</div></article>
+      </section>
+      <div class="wi-notice" id="siKeywordRecentOnly" hidden></div>
       <div class="wa-toolbar">
         <span class="wi-count" id="siKeywordCount"></span>
         <button class="btn" id="siKeywordExportBtn" type="button">Export CSV (all filtered)</button>
@@ -762,13 +796,28 @@
     </div>
     <div class="empty" id="siPagesEmptyNoData" hidden>No Search Console landing page data has been published yet.</div>
     <div id="siPagesBody" hidden>
+      <div class="field" style="max-width:360px;margin-bottom:10px;"><label for="siPagePeriod">Reporting period (landing pages, year-to-date)</label>
+        <select class="control" id="siPagePeriod"></select>
+      </div>
       <p style="color:var(--muted);font-size:12px;margin:0 0 12px;" id="siPagesPeriodNote"></p>
       <section class="wi-filters" aria-label="Landing page filters">
         <div class="field search"><label for="siPageQuery">Search</label><input class="control" id="siPageQuery" placeholder="URL or page title" /></div>
         <div class="field"><label for="siPageDirectory">Directory</label><input class="control" id="siPageDirectory" placeholder="/parking-product" /></div>
         <div class="field"><label for="siPageMinClicks">Min clicks</label><input class="control" id="siPageMinClicks" type="number" min="0" /></div>
         <div class="field"><label for="siPageMinImpressions">Min impressions</label><input class="control" id="siPageMinImpressions" type="number" min="0" /></div>
+        <div class="field"><label for="siPageMinCtr">Min CTR %</label><input class="control" id="siPageMinCtr" type="number" min="0" max="100" /></div>
+        <div class="field"><label for="siPageMaxCtr">Max CTR %</label><input class="control" id="siPageMaxCtr" type="number" min="0" max="100" /></div>
+        <div class="field"><label for="siPageMinPosition">Min position</label><input class="control" id="siPageMinPosition" type="number" min="0" /></div>
+        <div class="field"><label for="siPageMaxPosition">Max position</label><input class="control" id="siPageMaxPosition" type="number" min="0" /></div>
+        <div class="field"><label for="siPageExcludeUrls">Exclude URLs containing (comma-separated)</label><input class="control" id="siPageExcludeUrls" placeholder="e.g. /zh-Hans/, /fr/" /></div>
+        <div class="field" style="align-self:end;padding-bottom:9px;"><label style="display:flex;align-items:center;gap:6px;font-weight:600;font-size:12px;color:var(--ink);"><input type="checkbox" id="siPageExactPhrase" style="width:auto;" /> Exact URL match</label></div>
         <button class="clear" id="siPageClearBtn" type="button">Clear</button>
+      </section>
+      <section class="wa-stats" aria-label="Filtered landing page totals" style="margin-bottom:14px;">
+        <article class="card kpi"><div class="label">Clicks (filtered)</div><div class="value" id="siPageAggClicks">–</div></article>
+        <article class="card kpi"><div class="label">Impressions (filtered)</div><div class="value" id="siPageAggImpressions">–</div></article>
+        <article class="card kpi"><div class="label">CTR (filtered)</div><div class="value" id="siPageAggCtr">–</div></article>
+        <article class="card kpi"><div class="label">Avg. position (filtered, weighted)</div><div class="value" id="siPageAggPosition">–</div></article>
       </section>
       <div class="wa-toolbar">
         <span class="wi-count" id="siPageCount"></span>

@@ -29,6 +29,21 @@ function normalizeUrl(rawUrl) {
   return `https://${hostname}${path}${query}`;
 }
 
+// Real crawls routinely have several distinct URLs collapse onto the same
+// normalized address -- a www/non-www pair, an http->https redirect stub,
+// a locale duplicate that 301s into the canonical one. When that happens we
+// still want the match to carry the *best* available record for that
+// resource (its real title/metadata), not whichever variant the universe
+// query happened to return first -- e.g. a redirect stub with no title must
+// not shadow the actual indexable page at the same address.
+function recordQuality(rec) {
+  let score = 0;
+  if (rec.title) score += 2;
+  if (rec.hasContent) score += 1;
+  if (rec.indexability === 'Indexable') score += 1;
+  return score;
+}
+
 // Builds a lookup index from the Website Intelligence URL universe
 // (db.getCrawlUrlUniverse's rows: {url, canonicalUrl, ...}) once per
 // request, not per row -- O(n) to build, O(1) per GSC URL matched against it.
@@ -37,10 +52,16 @@ function buildUrlIndex(universe) {
   const byNormalizedCanonical = new Map();
   for (const rec of universe) {
     const n = normalizeUrl(rec.url);
-    if (n && !byNormalizedUrl.has(n)) byNormalizedUrl.set(n, rec);
+    if (n) {
+      const existing = byNormalizedUrl.get(n);
+      if (!existing || recordQuality(rec) > recordQuality(existing)) byNormalizedUrl.set(n, rec);
+    }
     if (rec.canonicalUrl) {
       const nc = normalizeUrl(rec.canonicalUrl);
-      if (nc && !byNormalizedCanonical.has(nc)) byNormalizedCanonical.set(nc, rec);
+      if (nc) {
+        const existingC = byNormalizedCanonical.get(nc);
+        if (!existingC || recordQuality(rec) > recordQuality(existingC)) byNormalizedCanonical.set(nc, rec);
+      }
     }
   }
   return { byNormalizedUrl, byNormalizedCanonical };

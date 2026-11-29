@@ -13,6 +13,8 @@ const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const skip = !TEST_DATABASE_URL ? 'set TEST_DATABASE_URL to a scratch database to run this suite' : false;
 const PORT = process.env.ANALYTICS_TEST_PORT || 3999;
 const BASE = `http://localhost:${PORT}`;
+const CLIENT_TOKEN = 'test-client-token';
+const authHeaders = { Authorization: `Bearer ${CLIENT_TOKEN}` };
 
 describe('combined filters + aggregate reconciliation (DB-backed, real server)', { skip }, () => {
   let serverProcess;
@@ -27,7 +29,7 @@ describe('combined filters + aggregate reconciliation (DB-backed, real server)',
     // (bypassing insertMentions's now()-default) so time-window filtering
     // and the previous-period comparison are fully deterministic.
     serverProcess = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], {
-      env: { ...process.env, DATABASE_URL: TEST_DATABASE_URL, PORT: String(PORT) },
+      env: { ...process.env, DATABASE_URL: TEST_DATABASE_URL, PORT: String(PORT), CLIENT_TOKEN },
       stdio: 'ignore'
     });
     await waitForHealth();
@@ -75,7 +77,7 @@ describe('combined filters + aggregate reconciliation (DB-backed, real server)',
   }
 
   test('default (unfiltered) analytics: sentiment and category totals reconcile with the overall total, excluding irrelevant rows', async () => {
-    const a = await (await fetch(`${BASE}/api/analytics`)).json();
+    const a = await (await fetch(`${BASE}/api/analytics`, { headers: authHeaders })).json();
     assert.equal(a.total, 5); // a1-a5, a6 excluded (relevant=false), a7/a8 outside the 14-day window
 
     const sentimentSum = a.sentiment.positive.count + a.sentiment.neutral.count + a.sentiment.negative.count + a.sentiment.unclassified.count;
@@ -96,7 +98,7 @@ describe('combined filters + aggregate reconciliation (DB-backed, real server)',
   });
 
   test('each category\'s sentiment split reconciles with that category\'s own count and with the overall sentiment totals', async () => {
-    const a = await (await fetch(`${BASE}/api/analytics`)).json();
+    const a = await (await fetch(`${BASE}/api/analytics`, { headers: authHeaders })).json();
     for (const c of a.categories) {
       const sum = c.sentiment.positive + c.sentiment.neutral + c.sentiment.negative + c.sentiment.unclassified;
       assert.equal(sum, c.count, `category ${c.category} sentiment split must sum to its own count`);
@@ -111,7 +113,7 @@ describe('combined filters + aggregate reconciliation (DB-backed, real server)',
   });
 
   test('previous-period comparison uses the immediately preceding 14-day window', async () => {
-    const a = await (await fetch(`${BASE}/api/analytics`)).json();
+    const a = await (await fetch(`${BASE}/api/analytics`, { headers: authHeaders })).json();
     assert.equal(a.previousPeriod.total, 2); // a7, a8
     assert.equal(a.previousPeriod.totalChangePct, 150); // (5-2)/2 * 100
     assert.equal(a.previousPeriod.sentiment.negative.count, 1);
@@ -119,7 +121,7 @@ describe('combined filters + aggregate reconciliation (DB-backed, real server)',
   });
 
   test('previousPeriod.categories reconciles with previousPeriod.total, for the Categories view\'s trend-vs-last-period', async () => {
-    const a = await (await fetch(`${BASE}/api/analytics`)).json();
+    const a = await (await fetch(`${BASE}/api/analytics`, { headers: authHeaders })).json();
     const prevCategorySum = a.previousPeriod.categories.reduce((s, c) => s + c.count, 0);
     assert.equal(prevCategorySum, a.previousPeriod.total);
     assert.equal(a.previousPeriod.categories.find((c) => c.category === 'parking').count, 1); // a7
@@ -127,8 +129,8 @@ describe('combined filters + aggregate reconciliation (DB-backed, real server)',
   });
 
   test('/api/mentions and /api/analytics agree on the same category filter', async () => {
-    const mentions = await (await fetch(`${BASE}/api/mentions?category=parking&pageSize=200`)).json();
-    const a = await (await fetch(`${BASE}/api/analytics?category=parking`)).json();
+    const mentions = await (await fetch(`${BASE}/api/mentions?category=parking&pageSize=200`, { headers: authHeaders })).json();
+    const a = await (await fetch(`${BASE}/api/analytics?category=parking`, { headers: authHeaders })).json();
     assert.equal(mentions.total, 3);
     assert.equal(a.total, 3);
     assert.equal(mentions.results.length, 3);
@@ -136,15 +138,15 @@ describe('combined filters + aggregate reconciliation (DB-backed, real server)',
   });
 
   test('combining category + sentiment filters (AND logic) narrows both endpoints identically', async () => {
-    const mentions = await (await fetch(`${BASE}/api/mentions?category=parking&sentiment=negative&pageSize=200`)).json();
-    const a = await (await fetch(`${BASE}/api/analytics?category=parking&sentiment=negative`)).json();
+    const mentions = await (await fetch(`${BASE}/api/mentions?category=parking&sentiment=negative&pageSize=200`, { headers: authHeaders })).json();
+    const a = await (await fetch(`${BASE}/api/analytics?category=parking&sentiment=negative`, { headers: authHeaders })).json();
     assert.equal(mentions.total, 2); // a1, a2 only -- a3 (parking/positive) and a6 (irrelevant) excluded
     assert.equal(a.total, 2);
     assert.ok(mentions.results.every((r) => r.category === 'parking' && r.sentiment === 'negative'));
   });
 
   test('clearing filters (days=14, no other params) restores the default unfiltered view', async () => {
-    const a = await (await fetch(`${BASE}/api/analytics?days=14`)).json();
+    const a = await (await fetch(`${BASE}/api/analytics?days=14`, { headers: authHeaders })).json();
     assert.equal(a.total, 5);
   });
 });

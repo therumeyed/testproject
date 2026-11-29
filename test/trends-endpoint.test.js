@@ -14,6 +14,8 @@ const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 const skip = !TEST_DATABASE_URL ? 'set TEST_DATABASE_URL to a scratch database to run this suite' : false;
 const PORT = process.env.TRENDS_TEST_PORT || 3994;
 const BASE = `http://localhost:${PORT}`;
+const CLIENT_TOKEN = 'test-client-token';
+const authHeaders = { Authorization: `Bearer ${CLIENT_TOKEN}` };
 
 describe('GET /api/trends (DB-backed, real server)', { skip }, () => {
   let serverProcess;
@@ -26,7 +28,7 @@ describe('GET /api/trends (DB-backed, real server)', { skip }, () => {
     await db.pool.query('TRUNCATE TABLE trend_observations, trend_related_queries, trends_fetch_status');
 
     serverProcess = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'server.js')], {
-      env: { ...process.env, DATABASE_URL: TEST_DATABASE_URL, PORT: String(PORT) },
+      env: { ...process.env, DATABASE_URL: TEST_DATABASE_URL, PORT: String(PORT), CLIENT_TOKEN },
       stdio: 'ignore'
     });
     for (let i = 0; i < 50; i++) {
@@ -46,7 +48,7 @@ describe('GET /api/trends (DB-backed, real server)', { skip }, () => {
   });
 
   test('with nothing fetched yet, every section reports lastUpdated: null without erroring', async () => {
-    const data = await (await fetch(`${BASE}/api/trends`)).json();
+    const data = await (await fetch(`${BASE}/api/trends`, { headers: authHeaders })).json();
     assert.equal(data.searchDemand.lastUpdated, null);
     assert.equal(data.emergingSearches.lastUpdated, null);
     assert.equal(data.seasonality.lastUpdated, null);
@@ -67,7 +69,7 @@ describe('GET /api/trends (DB-backed, real server)', { skip }, () => {
     await db.upsertTrendObservations(rows);
     await db.recordTrendsFetchAttempt({ requestType: 'daily', success: true });
 
-    const data = await (await fetch(`${BASE}/api/trends`)).json();
+    const data = await (await fetch(`${BASE}/api/trends`, { headers: authHeaders })).json();
     const spiked = data.searchDemand.series.find((s) => s.keyword === 'Melbourne Airport');
     const flat = data.searchDemand.series.find((s) => s.keyword === 'Melbourne Airport parking');
     assert.equal(spiked.stats.spikeStatus, 'spike');
@@ -83,7 +85,7 @@ describe('GET /api/trends (DB-backed, real server)', { skip }, () => {
       { seedKeyword: 'Melbourne Airport parking', series: 'daily_7d', queryType: 'rising', query: 'parking discount', value: 1200, isBreakout: false },
       { seedKeyword: 'Melbourne Airport parking', series: 'daily_7d', queryType: 'rising', query: 'long term parking', value: 150, isBreakout: false }
     ]);
-    const data = await (await fetch(`${BASE}/api/trends`)).json();
+    const data = await (await fetch(`${BASE}/api/trends`, { headers: authHeaders })).json();
     const general = data.emergingSearches.themes.find((t) => t.theme === 'Melbourne Airport');
     assert.equal(general.queries.length, 1); // "top" query excluded
     assert.equal(general.queries[0].isMassiveGrowth, true); // breakout counts as massive
@@ -97,14 +99,14 @@ describe('GET /api/trends (DB-backed, real server)', { skip }, () => {
 
   test('a fresh failed attempt after a prior success keeps the old data but flags stale: true', async () => {
     await db.recordTrendsFetchAttempt({ requestType: 'daily', success: false, statusCode: 40501, error: 'invalid field' });
-    const data = await (await fetch(`${BASE}/api/trends`)).json();
+    const data = await (await fetch(`${BASE}/api/trends`, { headers: authHeaders })).json();
     assert.equal(data.searchDemand.stale, true);
     assert.ok(data.searchDemand.lastUpdated, 'previous successful data must still be present, not cleared');
     assert.ok(data.searchDemand.series.some((s) => s.observations.length > 0));
   });
 
   test('daily and weekly series never mix: seasonality reads only weekly_5y, unaffected by daily_90d data', async () => {
-    const data = await (await fetch(`${BASE}/api/trends`)).json();
+    const data = await (await fetch(`${BASE}/api/trends`, { headers: authHeaders })).json();
     const seasonalityKw = data.seasonality.series.find((s) => s.keyword === 'Melbourne Airport');
     assert.deepEqual(seasonalityKw.observations, []); // only daily_90d rows were ever inserted for this test
     assert.equal(seasonalityKw.yoy, null);

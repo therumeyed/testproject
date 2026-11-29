@@ -34,6 +34,8 @@ function escapeHtml(str) {
 }
 
 const state = {
+  accessToken: '',
+  accessRole: '',
   tab: 'mentions',
   wiAdminMode: false,
   wiPane: 'search',
@@ -112,9 +114,9 @@ async function loadAll() {
   setLoading(true);
   try {
     const [analyticsRes, mentionsRes, wordCloudRes] = await Promise.all([
-      fetch(`/api/analytics?${apiQueryString()}`).then((r) => r.json()),
-      fetch(`/api/mentions?${apiQueryString({ page: state.page, pageSize: state.pageSize })}`).then((r) => r.json()),
-      fetch(`/api/word-cloud?${apiQueryString()}`).then((r) => r.json())
+      authFetch(`/api/analytics?${apiQueryString()}`).then((r) => r.json()),
+      authFetch(`/api/mentions?${apiQueryString({ page: state.page, pageSize: state.pageSize })}`).then((r) => r.json()),
+      authFetch(`/api/word-cloud?${apiQueryString()}`).then((r) => r.json())
     ]);
     state.analytics = analyticsRes;
     state.mentionsResp = mentionsRes;
@@ -739,7 +741,7 @@ async function backfillCategories() {
 }
 
 function exportCsv() {
-  fetch(`/api/mentions?${apiQueryString({ page: 1, pageSize: 1000 })}`)
+  authFetch(`/api/mentions?${apiQueryString({ page: 1, pageSize: 1000 })}`)
     .then((r) => r.json())
     .then((resp) => {
       const cols = ['source', 'category', 'sentiment', 'severity', 'category_confidence', 'title', 'snippet', 'author', 'first_seen_at', 'url'];
@@ -858,7 +860,7 @@ function wireEvents() {
 // mentions -- so it loads once at startup rather than on every loadAll().
 async function loadTrends() {
   try {
-    state.trends = await fetch('/api/trends').then((r) => r.json());
+    state.trends = await authFetch('/api/trends').then((r) => r.json());
   } catch (err) {
     console.error('Failed to load trends:', err);
   }
@@ -919,7 +921,7 @@ async function wiRunSearch() {
   if (q) statusEl.textContent = 'Searching…';
   let data;
   try {
-    data = await fetch(`/api/airport-search/search?q=${encodeURIComponent(q)}&limit=${state.wiLimit}`).then((r) => r.json());
+    data = await authFetch(`/api/airport-search/search?q=${encodeURIComponent(q)}&limit=${state.wiLimit}`).then((r) => r.json());
   } catch (err) {
     if (seq === wiSearchSeq) statusEl.textContent = 'Search failed -- please try again.';
     return;
@@ -994,7 +996,7 @@ async function wiExportCsv() {
   btn.disabled = true;
   btn.textContent = 'Exporting…';
   try {
-    const data = await fetch(`/api/airport-search/search?q=${encodeURIComponent(q)}&limit=${total}`).then((r) => r.json());
+    const data = await authFetch(`/api/airport-search/search?q=${encodeURIComponent(q)}&limit=${total}`).then((r) => r.json());
     const cols = ['url', 'canonicalUrl', 'title', 'site', 'crawlDate', 'matchedInTitle', 'snippet', 'groupUrls'];
     const csvEscape = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const plainSnippet = (s) => (s || '').replace(/<\/?mark>/g, '');
@@ -1036,7 +1038,7 @@ async function waLoad() {
   document.getElementById('waBody').hidden = true;
   document.getElementById('waEmptyNoCrawl').hidden = true;
   state.waViewMode = state.waViewMode || 'indexable';
-  state.waData = await fetch(`/api/airport-search/architecture?mode=${encodeURIComponent(state.waViewMode)}`).then((r) => r.json());
+  state.waData = await authFetch(`/api/airport-search/architecture?mode=${encodeURIComponent(state.waViewMode)}`).then((r) => r.json());
   state.waExpandedPaths = state.waExpandedPaths || new Set();
   state.waView = state.waView || 'tree';
   state.waCurrentDir = state.waCurrentDir || '/';
@@ -1228,7 +1230,7 @@ function waRenderDirDetail() {
   document.getElementById('waDirDetailSub').textContent =
     `${pages.length} URL(s) in this directory and its subdirectories${pages.length > 200 ? ' (showing first 200 -- export CSV for all)' : ''}`;
   document.getElementById('waDirExportBtn').onclick = () => {
-    window.location.href = `/api/airport-search/architecture/export?dir=${encodeURIComponent(node.path)}`;
+    downloadWithAuth(`/api/airport-search/architecture/export?dir=${encodeURIComponent(node.path)}`, 'website-architecture.csv');
   };
   const unavailable = '<span class="unavailable">Not available</span>';
   document.getElementById('waDirDetailRows').innerHTML = pages.slice(0, 200).map((p) => `
@@ -1280,7 +1282,7 @@ async function ciLoad() {
 
 async function ciFetch() {
   const qs = ciQueryString({ page: state.ciPage, pageSize: 50 });
-  const data = await fetch(`/api/airport-search/inventory?${qs}`).then((r) => r.json());
+  const data = await authFetch(`/api/airport-search/inventory?${qs}`).then((r) => r.json());
   state.ciData = data;
   ciRender();
 }
@@ -1379,7 +1381,7 @@ function ciRenderPager(data) {
 }
 
 function ciExportCsv() {
-  window.location.href = `/api/airport-search/inventory/export?${ciQueryString()}`;
+  downloadWithAuth(`/api/airport-search/inventory/export?${ciQueryString()}`, 'melbourne-airport-content-inventory.csv');
 }
 
 function wiAdminToken() {
@@ -1395,8 +1397,9 @@ async function wiCheckSignedIn() {
     signedIn.hidden = true;
     return;
   }
-  const res = await fetch('/admin/airport-search/login', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
-  if (res.status === 403) {
+  const res = await fetch('/auth/login', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+  const data = res.ok ? await res.json() : null;
+  if (!data || data.role !== 'admin') {
     sessionStorage.removeItem('adminToken');
     signedOut.hidden = false;
     signedIn.hidden = true;
@@ -1414,9 +1417,12 @@ async function wiSignIn() {
   errorEl.hidden = true;
   const token = input.value.trim();
   if (!token) return;
-  const res = await fetch('/admin/airport-search/login', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
-  if (res.status === 403) {
-    errorEl.textContent = 'That token was rejected. Please check it and try again.';
+  const res = await fetch('/auth/login', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+  const data = res.ok ? await res.json() : null;
+  // Admin upload/stage/publish actions need the admin tier specifically --
+  // a valid client token authenticates but must not unlock this section.
+  if (!data || data.role !== 'admin') {
+    errorEl.textContent = 'That token was rejected, or is a client (not admin) token. Please check it and try again.';
     errorEl.hidden = false;
     return;
   }
@@ -1609,7 +1615,7 @@ function wireWebsiteIntelligenceEvents() {
   });
 
   document.getElementById('waExportRootBtn').addEventListener('click', () => {
-    window.location.href = '/api/airport-search/architecture/export?dir=' + encodeURIComponent('/');
+    downloadWithAuth('/api/airport-search/architecture/export?dir=' + encodeURIComponent('/'), 'website-architecture.csv');
   });
 
   document.querySelectorAll('#waViewMode button[data-viewmode]').forEach((btn) => {
@@ -1892,15 +1898,39 @@ function siLoadCurrentPane() {
   else siLoadOverview();
 }
 
+// Loaded once per session (not per pane) -- every published dataset of
+// every type, used to populate the reporting-period selector on whichever
+// pane the person is on, regardless of which one they opened first.
+async function siEnsureDatasetsLoaded() {
+  if (state.siDatasets) return state.siDatasets;
+  const data = await authFetch('/api/search-intelligence/datasets').then((r) => r.json());
+  state.siDatasets = data.datasets || {};
+  return state.siDatasets;
+}
+
+function siPopulatePeriodSelect(selectId, type, currentId) {
+  const sel = document.getElementById(selectId);
+  const list = (state.siDatasets && state.siDatasets[type]) || [];
+  if (!list.length) { sel.innerHTML = '<option value="">No published datasets</option>'; return; }
+  sel.innerHTML = list.map((d) => {
+    const label = `${formatCrawlDate(d.periodStart)} – ${formatCrawlDate(d.periodEnd)}${d.periodConfidence !== 'explicit' ? ' (inferred period)' : ''}`;
+    return `<option value="${d.id}" ${String(d.id) === String(currentId) ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+  }).join('');
+}
+
 let siTrendChart;
 let siChartMetric = 'clicks';
 
 async function siLoadOverview() {
-  const data = await fetch('/api/search-intelligence/overview').then((r) => r.json());
+  const qs = new URLSearchParams();
+  if (state.siOverviewDatasetId) qs.set('datasetId', state.siOverviewDatasetId);
+  const data = await authFetch(`/api/search-intelligence/overview?${qs}`).then((r) => r.json());
   state.siOverview = data;
   const noData = document.getElementById('siEmptyNoData');
   const body = document.getElementById('siOverviewBody');
   if (!data.hasData) { noData.hidden = false; body.hidden = true; return; }
+  await siEnsureDatasetsLoaded();
+  siPopulatePeriodSelect('siOverviewPeriod', 'daily_site', data.datasetId);
   noData.hidden = true;
   body.hidden = false;
 
@@ -1944,10 +1974,15 @@ function siRenderTrendChart(trend) {
 
 function siKeywordQueryString(extra) {
   const p = new URLSearchParams();
+  if (state.siKeywordDatasetId) p.set('datasetId', state.siKeywordDatasetId);
   if (state.siKeywordQuery) p.set('q', state.siKeywordQuery);
+  if (state.siExactPhrase) p.set('qExact', 'true');
+  if (state.siExcludeKeywords) p.set('exclude', state.siExcludeKeywords);
   if (state.siMinClicks) p.set('minClicks', state.siMinClicks);
   if (state.siMinImpressions) p.set('minImpressions', state.siMinImpressions);
   if (state.siMinCtr) p.set('minCtr', Number(state.siMinCtr) / 100);
+  if (state.siMaxCtr) p.set('maxCtr', Number(state.siMaxCtr) / 100);
+  if (state.siMinPosition) p.set('minPosition', state.siMinPosition);
   if (state.siMaxPosition) p.set('maxPosition', state.siMaxPosition);
   p.set('sortBy', state.siKeywordSortBy || 'clicks');
   p.set('sortDir', state.siKeywordSortDir || 'desc');
@@ -1958,8 +1993,23 @@ function siKeywordQueryString(extra) {
 async function siLoadKeywords() {
   state.siKeywordPage = state.siKeywordPage || 1;
   const qs = siKeywordQueryString({ page: state.siKeywordPage, pageSize: 50 });
-  const data = await fetch(`/api/search-intelligence/keywords?${qs}`).then((r) => r.json());
+  const data = await authFetch(`/api/search-intelligence/keywords?${qs}`).then((r) => r.json());
   state.siKeywordData = data;
+  state.siKeywordRecentOnly = null;
+  if (data.hasData) {
+    await siEnsureDatasetsLoaded();
+    siPopulatePeriodSelect('siKeywordPeriod', 'queries', data.datasetId);
+  }
+  // A query absent from the year-to-date Queries export can still appear in
+  // the last-30-days query-to-page dataset (GSC's own export/anonymisation
+  // limits, not necessarily zero real activity -- see Overview) -- surface
+  // that rather than letting a 0-result search look like it was never
+  // searched for at all.
+  const typedQuery = (state.siKeywordQuery || '').trim();
+  if (data.hasData && data.totalCount === 0 && typedQuery) {
+    const recent = await authFetch(`/api/search-intelligence/keyword-pages?${new URLSearchParams({ query: typedQuery })}`).then((r) => r.json());
+    if (recent.hasData && recent.pages && recent.pages.length) state.siKeywordRecentOnly = { query: typedQuery, ...recent };
+  }
   siRenderKeywords();
 }
 
@@ -1976,6 +2026,21 @@ function siRenderKeywords() {
   document.getElementById('siKeywordsPeriodNote').textContent =
     `Keyword metrics: ${formatCrawlDate(data.periodStart)} – ${formatCrawlDate(data.periodEnd)} (year-to-date).` +
     (data.queryPageDataset ? ` Landing-page relationships below are from a SHORTER, separate period: ${formatCrawlDate(data.queryPageDataset.periodStart)} – ${formatCrawlDate(data.queryPageDataset.periodEnd)} -- they do not cover the full keyword history above.` : ' No landing-page relationship data is published.');
+
+  const agg = data.aggregate || {};
+  document.getElementById('siKeywordAggClicks').textContent = siNum(agg.clicks);
+  document.getElementById('siKeywordAggImpressions').textContent = siNum(agg.impressions);
+  document.getElementById('siKeywordAggCtr').textContent = siPct(agg.ctr);
+  document.getElementById('siKeywordAggPosition').textContent = siPos(agg.avgPosition);
+
+  const recentOnlyEl = document.getElementById('siKeywordRecentOnly');
+  if (state.siKeywordRecentOnly) {
+    const r = state.siKeywordRecentOnly;
+    recentOnlyEl.hidden = false;
+    recentOnlyEl.innerHTML = `No match for "${escapeHtml(r.query)}" in the year-to-date keyword dataset above, but it does appear in the last-30-days keyword-to-page data (${formatCrawlDate(r.periodStart)} – ${formatCrawlDate(r.periodEnd)}), with ${r.pages.length} associated landing page${r.pages.length === 1 ? '' : 's'}. This does not mean the query had no activity over the full year -- GSC's own export/anonymisation limits can omit lower-volume queries from longer-range reports.`;
+  } else {
+    recentOnlyEl.hidden = true;
+  }
 
   document.getElementById('siKeywordCount').textContent = `${data.totalCount.toLocaleString()} matching keyword${data.totalCount === 1 ? '' : 's'}`;
 
@@ -2014,7 +2079,7 @@ function siRenderPager(summaryId, pagerId, data, currentPage) {
 }
 
 async function siShowKeywordDetail(query) {
-  const data = await fetch(`/api/search-intelligence/keyword-pages?${new URLSearchParams({ query })}`).then((r) => r.json());
+  const data = await authFetch(`/api/search-intelligence/keyword-pages?${new URLSearchParams({ query })}`).then((r) => r.json());
   const panel = document.getElementById('siKeywordDetail');
   panel.hidden = false;
   document.getElementById('siKeywordDetailTitle').textContent = query;
@@ -2036,10 +2101,17 @@ async function siShowKeywordDetail(query) {
 
 function siPageQueryString(extra) {
   const p = new URLSearchParams();
+  if (state.siPageDatasetId) p.set('datasetId', state.siPageDatasetId);
   if (state.siPageQuery) p.set('q', state.siPageQuery);
+  if (state.siPageExactPhrase) p.set('qExact', 'true');
+  if (state.siPageExcludeUrls) p.set('exclude', state.siPageExcludeUrls);
   if (state.siPageDirectory) p.set('directory', state.siPageDirectory);
   if (state.siPageMinClicks) p.set('minClicks', state.siPageMinClicks);
   if (state.siPageMinImpressions) p.set('minImpressions', state.siPageMinImpressions);
+  if (state.siPageMinCtr) p.set('minCtr', Number(state.siPageMinCtr) / 100);
+  if (state.siPageMaxCtr) p.set('maxCtr', Number(state.siPageMaxCtr) / 100);
+  if (state.siPageMinPosition) p.set('minPosition', state.siPageMinPosition);
+  if (state.siPageMaxPosition) p.set('maxPosition', state.siPageMaxPosition);
   p.set('sortBy', state.siPageSortBy || 'clicks');
   p.set('sortDir', state.siPageSortDir || 'desc');
   Object.entries(extra || {}).forEach(([k, v]) => p.set(k, v));
@@ -2049,8 +2121,12 @@ function siPageQueryString(extra) {
 async function siLoadPages() {
   state.siPagePage = state.siPagePage || 1;
   const qs = siPageQueryString({ page: state.siPagePage, pageSize: 50 });
-  const data = await fetch(`/api/search-intelligence/pages?${qs}`).then((r) => r.json());
+  const data = await authFetch(`/api/search-intelligence/pages?${qs}`).then((r) => r.json());
   state.siPageData = data;
+  if (data.hasData) {
+    await siEnsureDatasetsLoaded();
+    siPopulatePeriodSelect('siPagePeriod', 'pages', data.datasetId);
+  }
   siRenderPages();
 }
 
@@ -2067,6 +2143,12 @@ function siRenderPages() {
   document.getElementById('siPagesPeriodNote').textContent =
     `Landing page metrics: ${formatCrawlDate(data.periodStart)} – ${formatCrawlDate(data.periodEnd)} (year-to-date).` +
     (data.queryPageDataset ? ` Query relationships below are from a SHORTER, separate period: ${formatCrawlDate(data.queryPageDataset.periodStart)} – ${formatCrawlDate(data.queryPageDataset.periodEnd)}.` : ' No query relationship data is published.');
+
+  const agg = data.aggregate || {};
+  document.getElementById('siPageAggClicks').textContent = siNum(agg.clicks);
+  document.getElementById('siPageAggImpressions').textContent = siNum(agg.impressions);
+  document.getElementById('siPageAggCtr').textContent = siPct(agg.ctr);
+  document.getElementById('siPageAggPosition').textContent = siPos(agg.avgPosition);
 
   document.getElementById('siPageCount').textContent = `${data.totalCount.toLocaleString()} matching landing page${data.totalCount === 1 ? '' : 's'}`;
 
@@ -2099,7 +2181,7 @@ function siRenderPages() {
 }
 
 async function siShowPageDetail(normalizedUrl) {
-  const data = await fetch(`/api/search-intelligence/page-queries?${new URLSearchParams({ normalizedUrl })}`).then((r) => r.json());
+  const data = await authFetch(`/api/search-intelligence/page-queries?${new URLSearchParams({ normalizedUrl })}`).then((r) => r.json());
   const panel = document.getElementById('siPageDetail');
   panel.hidden = false;
   document.getElementById('siPageDetailTitle').textContent = normalizedUrl;
@@ -2127,13 +2209,32 @@ function wireSearchIntelligenceEvents() {
     document.querySelectorAll('#siMetricToggle button').forEach((b) => b.classList.toggle('on', b === btn));
     if (state.siOverview && state.siOverview.trend) siRenderTrendChart(state.siOverview.trend);
   });
+  document.getElementById('siOverviewPeriod').addEventListener('change', (e) => {
+    state.siOverviewDatasetId = e.target.value;
+    siLoadOverview();
+  });
 
+  document.getElementById('siKeywordPeriod').addEventListener('change', (e) => {
+    state.siKeywordDatasetId = e.target.value;
+    state.siKeywordPage = 1;
+    siLoadKeywords();
+  });
   document.getElementById('siKeywordQuery').addEventListener('input', debounce(() => {
     state.siKeywordQuery = document.getElementById('siKeywordQuery').value;
     state.siKeywordPage = 1;
     siLoadKeywords();
   }, 300));
-  ['siMinClicks', 'siMinImpressions', 'siMinCtr', 'siMaxPosition'].forEach((id) => {
+  document.getElementById('siExcludeKeywords').addEventListener('input', debounce(() => {
+    state.siExcludeKeywords = document.getElementById('siExcludeKeywords').value;
+    state.siKeywordPage = 1;
+    siLoadKeywords();
+  }, 300));
+  document.getElementById('siExactPhrase').addEventListener('change', (e) => {
+    state.siExactPhrase = e.target.checked;
+    state.siKeywordPage = 1;
+    siLoadKeywords();
+  });
+  ['siMinClicks', 'siMinImpressions', 'siMinCtr', 'siMaxCtr', 'siMinPosition', 'siMaxPosition'].forEach((id) => {
     document.getElementById(id).addEventListener('input', debounce(() => {
       state[id] = document.getElementById(id).value;
       state.siKeywordPage = 1;
@@ -2141,8 +2242,11 @@ function wireSearchIntelligenceEvents() {
     }, 300));
   });
   document.getElementById('siKeywordClearBtn').addEventListener('click', () => {
-    state.siKeywordQuery = ''; state.siMinClicks = ''; state.siMinImpressions = ''; state.siMinCtr = ''; state.siMaxPosition = '';
-    ['siKeywordQuery', 'siMinClicks', 'siMinImpressions', 'siMinCtr', 'siMaxPosition'].forEach((id) => { document.getElementById(id).value = ''; });
+    state.siKeywordQuery = ''; state.siMinClicks = ''; state.siMinImpressions = '';
+    state.siMinCtr = ''; state.siMaxCtr = ''; state.siMinPosition = ''; state.siMaxPosition = '';
+    state.siExcludeKeywords = ''; state.siExactPhrase = false;
+    ['siKeywordQuery', 'siMinClicks', 'siMinImpressions', 'siMinCtr', 'siMaxCtr', 'siMinPosition', 'siMaxPosition', 'siExcludeKeywords'].forEach((id) => { document.getElementById(id).value = ''; });
+    document.getElementById('siExactPhrase').checked = false;
     state.siKeywordPage = 1;
     siLoadKeywords();
   });
@@ -2166,9 +2270,14 @@ function wireSearchIntelligenceEvents() {
     siLoadKeywords();
   });
   document.getElementById('siKeywordExportBtn').addEventListener('click', () => {
-    window.location.href = `/api/search-intelligence/keywords/export?${siKeywordQueryString()}`;
+    downloadWithAuth(`/api/search-intelligence/keywords/export?${siKeywordQueryString()}`, 'search-intelligence-keywords.csv');
   });
 
+  document.getElementById('siPagePeriod').addEventListener('change', (e) => {
+    state.siPageDatasetId = e.target.value;
+    state.siPagePage = 1;
+    siLoadPages();
+  });
   document.getElementById('siPageQuery').addEventListener('input', debounce(() => {
     state.siPageQuery = document.getElementById('siPageQuery').value;
     state.siPagePage = 1;
@@ -2179,7 +2288,17 @@ function wireSearchIntelligenceEvents() {
     state.siPagePage = 1;
     siLoadPages();
   }, 300));
-  ['siPageMinClicks', 'siPageMinImpressions'].forEach((id) => {
+  document.getElementById('siPageExcludeUrls').addEventListener('input', debounce(() => {
+    state.siPageExcludeUrls = document.getElementById('siPageExcludeUrls').value;
+    state.siPagePage = 1;
+    siLoadPages();
+  }, 300));
+  document.getElementById('siPageExactPhrase').addEventListener('change', (e) => {
+    state.siPageExactPhrase = e.target.checked;
+    state.siPagePage = 1;
+    siLoadPages();
+  });
+  ['siPageMinClicks', 'siPageMinImpressions', 'siPageMinCtr', 'siPageMaxCtr', 'siPageMinPosition', 'siPageMaxPosition'].forEach((id) => {
     document.getElementById(id).addEventListener('input', debounce(() => {
       state[id] = document.getElementById(id).value;
       state.siPagePage = 1;
@@ -2188,7 +2307,10 @@ function wireSearchIntelligenceEvents() {
   });
   document.getElementById('siPageClearBtn').addEventListener('click', () => {
     state.siPageQuery = ''; state.siPageDirectory = ''; state.siPageMinClicks = ''; state.siPageMinImpressions = '';
-    ['siPageQuery', 'siPageDirectory', 'siPageMinClicks', 'siPageMinImpressions'].forEach((id) => { document.getElementById(id).value = ''; });
+    state.siPageMinCtr = ''; state.siPageMaxCtr = ''; state.siPageMinPosition = ''; state.siPageMaxPosition = '';
+    state.siPageExcludeUrls = ''; state.siPageExactPhrase = false;
+    ['siPageQuery', 'siPageDirectory', 'siPageMinClicks', 'siPageMinImpressions', 'siPageMinCtr', 'siPageMaxCtr', 'siPageMinPosition', 'siPageMaxPosition', 'siPageExcludeUrls'].forEach((id) => { document.getElementById(id).value = ''; });
+    document.getElementById('siPageExactPhrase').checked = false;
     state.siPagePage = 1;
     siLoadPages();
   });
@@ -2212,7 +2334,7 @@ function wireSearchIntelligenceEvents() {
     siLoadPages();
   });
   document.getElementById('siPageExportBtn').addEventListener('click', () => {
-    window.location.href = `/api/search-intelligence/pages/export?${siPageQueryString()}`;
+    downloadWithAuth(`/api/search-intelligence/pages/export?${siPageQueryString()}`, 'search-intelligence-pages.csv');
   });
 
   const gscDropzone = document.getElementById('gscDropzone');
@@ -2239,12 +2361,106 @@ function wireSearchIntelligenceEvents() {
   });
 }
 
+// The whole app -- every tab, not just the admin sections -- sits behind
+// this gate: GSC and website-intelligence data is commercially sensitive
+// and must not be reachable by an anonymous visitor. A client or admin
+// token (checked server-side by every /api/* route via requireClient)
+// unlocks read/export access to every module; the separate admin sign-in
+// inside Website Intelligence (still its own distinct token, unchanged)
+// is required on top of this for upload/stage/publish actions.
+let appStarted = false;
+
+function showAuthGate(message) {
+  document.getElementById('authGate').hidden = false;
+  document.getElementById('productTabs').hidden = true;
+  document.getElementById('mentionsTab').hidden = true;
+  document.getElementById('wiTab').hidden = true;
+  document.getElementById('siTab').hidden = true;
+  const errorEl = document.getElementById('authSignInError');
+  if (message) { errorEl.textContent = message; errorEl.hidden = false; } else { errorEl.hidden = true; }
+}
+
+function startApp() {
+  document.getElementById('authGate').hidden = true;
+  document.getElementById('productTabs').hidden = false;
+  if (!appStarted) {
+    appStarted = true;
+    wireEvents();
+    wireWebsiteIntelligenceEvents();
+    wireSearchIntelligenceEvents();
+  }
+  loadAll();
+  loadTrends();
+  applyProductTabVisibility();
+  if (state.tab === 'search-intelligence') siLoadCurrentPane();
+  if (state.tab === 'website-intelligence') wiLoadCurrentPane();
+}
+
+async function authSignIn() {
+  const input = document.getElementById('authTokenInput');
+  const token = input.value.trim();
+  if (!token) return;
+  const res = await fetch('/auth/login', { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok) { showAuthGate('That token was rejected. Please check it and try again.'); return; }
+  const { role } = await res.json();
+  state.accessToken = token;
+  state.accessRole = role;
+  sessionStorage.setItem('accessToken', token);
+  sessionStorage.setItem('accessRole', role);
+  input.value = '';
+  startApp();
+}
+
+// Every /api/* read/export call goes through this instead of a bare
+// fetch() -- attaches the signed-in access token, and if the server ever
+// rejects it (revoked, or a stale token from an earlier server restart),
+// drops back to the sign-in gate rather than rendering an empty/broken
+// dashboard. Server-side enforcement (requireClient on every route) is
+// the real boundary; this just keeps the UI honest about it.
+function authFetch(url, options = {}) {
+  const headers = { ...(options.headers || {}), Authorization: `Bearer ${state.accessToken}` };
+  return fetch(url, { ...options, headers }).then((res) => {
+    if (res.status === 403) {
+      sessionStorage.removeItem('accessToken');
+      sessionStorage.removeItem('accessRole');
+      state.accessToken = '';
+      state.accessRole = '';
+      showAuthGate('Your session has expired. Please sign in again.');
+    }
+    return res;
+  });
+}
+
+// CSV exports are plain browser navigations today (window.location.href),
+// which can't carry an Authorization header -- so they're fetched as a
+// blob through authFetch instead and saved via a throwaway object URL.
+async function downloadWithAuth(url, suggestedName) {
+  const res = await authFetch(url);
+  if (!res.ok) { alert('Export failed. Please try again.'); return; }
+  const blob = await res.blob();
+  const cd = res.headers.get('Content-Disposition') || '';
+  const match = /filename="([^"]+)"/.exec(cd);
+  const filename = match ? match[1] : suggestedName;
+  const a = document.createElement('a');
+  const objectUrl = URL.createObjectURL(blob);
+  a.href = objectUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(objectUrl);
+}
+
 readStateFromUrl();
-wireEvents();
-wireWebsiteIntelligenceEvents();
-wireSearchIntelligenceEvents();
-loadAll();
-loadTrends();
-applyProductTabVisibility();
-if (state.tab === 'search-intelligence') siLoadCurrentPane();
-if (state.tab === 'website-intelligence') wiLoadCurrentPane();
+document.getElementById('authSignInBtn').addEventListener('click', authSignIn);
+document.getElementById('authTokenInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') authSignIn(); });
+
+const storedAccessToken = sessionStorage.getItem('accessToken');
+const storedAccessRole = sessionStorage.getItem('accessRole');
+if (storedAccessToken && storedAccessRole) {
+  state.accessToken = storedAccessToken;
+  state.accessRole = storedAccessRole;
+  startApp();
+} else {
+  showAuthGate();
+}
