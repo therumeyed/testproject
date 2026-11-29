@@ -505,17 +505,23 @@ async function getCrawlUrlUniverse(crawlId) {
 
 // Introspection-based (not hardcoded to a specific table shape), so this
 // keeps working as a generic full-data backup across future schema changes
-// in this file -- every table in the airport_search schema, every row,
-// every column, as plain JSON. Table names come from information_schema,
-// never from request input, so interpolating them below isn't an
-// injection risk.
-async function exportAllTables() {
+// in this file -- every table in the given schema, every row, every
+// column, as plain JSON. Table names come from information_schema, never
+// from request input, so interpolating them below isn't an injection
+// risk; `schema` itself IS caller-controllable (see the two admin export
+// routes that call this), so it's checked against a fixed allowlist of
+// the three schemas that actually live in this database, rather than
+// interpolated directly.
+const EXPORTABLE_SCHEMAS = ['airport_search', 'search_intelligence', 'strategic_intelligence'];
+async function exportAllTables(schema = 'airport_search') {
+  if (!EXPORTABLE_SCHEMAS.includes(schema)) throw new Error(`unknown schema: ${schema}`);
   const { rows: tables } = await pool.query(
-    `SELECT table_name FROM information_schema.tables WHERE table_schema = 'airport_search' ORDER BY table_name`
+    `SELECT table_name FROM information_schema.tables WHERE table_schema = $1 ORDER BY table_name`,
+    [schema]
   );
   const dump = {};
   for (const { table_name } of tables) {
-    const { rows } = await pool.query(`SELECT * FROM airport_search."${table_name}" ORDER BY 1`);
+    const { rows } = await pool.query(`SELECT * FROM "${schema}"."${table_name}" ORDER BY 1`);
     dump[table_name] = rows;
   }
   return dump;

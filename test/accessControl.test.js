@@ -29,7 +29,10 @@ const CLIENT_ROUTES = [
   '/api/search-intelligence/overview', '/api/search-intelligence/keywords', '/api/search-intelligence/pages',
   '/api/search-intelligence/url-matching-report', '/api/strategic-intelligence/investigations'
 ];
-const ADMIN_ROUTES_GET = ['/admin/airport-search/crawls', '/admin/gsc/datasets', '/admin/strategic-intelligence/investigations', '/admin/strategic-intelligence/suggested-topics'];
+const ADMIN_ROUTES_GET = [
+  '/admin/airport-search/crawls', '/admin/gsc/datasets', '/admin/strategic-intelligence/investigations', '/admin/strategic-intelligence/suggested-topics',
+  '/admin/airport-search/export', '/admin/search-intelligence/export', '/admin/strategic-intelligence/export'
+];
 
 describe('access control across every tier (DB-backed, real server)', { skip }, () => {
   let serverProcess;

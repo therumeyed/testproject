@@ -790,6 +790,30 @@ app.get('/admin/airport-search/export', requireAdmin, async (req, res) => {
   }
 });
 
+// Same generic export mechanism, for the other two schemas sharing this
+// same database (Search Intelligence, and Strategic Intelligence once it
+// exists) -- so a pre-migration backup can cover the whole database, not
+// just airport_search.
+app.get('/admin/search-intelligence/export', requireAdmin, async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  try {
+    const dump = await airportSearchDb.exportAllTables('search_intelligence');
+    res.json({ ok: true, exportedAt: new Date().toISOString(), tables: dump });
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/admin/strategic-intelligence/export', requireAdmin, async (req, res) => {
+  if (!process.env.AIRPORT_INTEL_DATABASE_URL) return res.status(400).json({ error: 'AIRPORT_INTEL_DATABASE_URL not set' });
+  try {
+    const dump = await airportSearchDb.exportAllTables('strategic_intelligence');
+    res.json({ ok: true, exportedAt: new Date().toISOString(), tables: dump });
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err.message });
+  }
+});
+
 // ---------------------------------------------------------------------
 // Search Intelligence (Google Search Console) -- its own logical schema in
 // the same database as Website Intelligence (AIRPORT_INTEL_DATABASE_URL),
