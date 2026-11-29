@@ -9,7 +9,7 @@
 const Anthropic = require('@anthropic-ai/sdk');
 const { z } = require('zod');
 const { zodOutputFormat } = require('@anthropic-ai/sdk/helpers/zod');
-const { TOOL_DEFINITIONS, executeTool } = require('./tools');
+const { TOOL_DEFINITIONS, executeTool, resolvePinnedRefs } = require('./tools');
 const siDb = require('./db');
 
 const PROMPT_VERSION = 'topic-intelligence-v1';
@@ -165,12 +165,12 @@ function recordDatasetRef(datasetRefs, resultPayload) {
   }
 }
 
-async function runToolCall(investigationId, seq, toolUseBlock, iteration, datasetRefs) {
+async function runToolCall(investigationId, seq, toolUseBlock, iteration, datasetRefs, pinnedRefs) {
   await siDb.appendEvent(investigationId, seq, 'tool_call', { toolName: toolUseBlock.name, payload: { iteration, input: toolUseBlock.input } });
   let resultPayload;
   let isError = false;
   try {
-    resultPayload = await executeTool(toolUseBlock.name, toolUseBlock.input);
+    resultPayload = await executeTool(toolUseBlock.name, toolUseBlock.input, pinnedRefs);
     recordDatasetRef(datasetRefs, resultPayload);
   } catch (err) {
     isError = true;
@@ -240,6 +240,16 @@ async function runInvestigation(investigationId) {
 
   await siDb.markRunning(investigationId);
 
+  // Resolved once, up front, and reused for every tool call made during
+  // this investigation -- "Ensure the selected dataset versions remain
+  // consistent throughout each investigation": without this, each GSC/
+  // website tool call independently re-resolves "latest published", so an
+  // admin staging+publishing a new dataset or crawl mid-run could silently
+  // blend two generations into one report.
+  const pinnedRefs = await resolvePinnedRefs();
+  let seq = 0;
+  await siDb.appendEvent(investigationId, seq, 'status_change', { payload: { pinnedRefs } });
+
   const tools = [
     ...TOOL_DEFINITIONS,
     { type: 'web_fetch_20260209', name: 'web_fetch', max_uses: 5, allowed_domains: APPROVED_WEBSITE_DOMAINS }
@@ -247,7 +257,6 @@ async function runInvestigation(investigationId) {
 
   const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 };
   let toolCallCount = 0;
-  let seq = 0;
   // Server-tool activity (web_fetch) arrives as `server_tool_use` /
   // `web_fetch_tool_result` content blocks, already resolved within the
   // same assistant turn -- a structurally different shape from the custom
@@ -348,7 +357,7 @@ async function runInvestigation(investigationId) {
       }
       seq += 2;
       toolCallCount += 1;
-      toolResults.push(await runToolCall(investigationId, seq - 1, block, iteration, datasetRefs));
+      toolResults.push(await runToolCall(investigationId, seq - 1, block, iteration, datasetRefs, pinnedRefs));
     }
     messages.push({ role: 'user', content: toolResults });
     if (iteration === config.maxIterations - 1) loopExitReason = 'max_iterations_reached';

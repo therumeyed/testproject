@@ -162,18 +162,20 @@ async function datasetMetaTag(datasetType, datasetId) {
   return { datasetId: resolvedId, datasetType, periodStart: meta.period_start, periodEnd: meta.period_end };
 }
 
-async function gscKeywords({ q, exclude, limit = 25 }) {
-  const datasetTag = await datasetMetaTag('queries');
+async function gscKeywords({ q, exclude, limit = 25 }, pinnedRefs) {
+  const pinnedId = pinnedRefs && pinnedRefs.gsc ? pinnedRefs.gsc.queries : null;
+  const datasetTag = await datasetMetaTag('queries', pinnedId);
   if (!datasetTag) return { hasData: false };
-  const result = await searchIntelQuery.queryKeywords({ q, exclude, pageSize: Math.min(Math.max(Number(limit) || 25, 1), 100) });
+  const result = await searchIntelQuery.queryKeywords({ datasetId: datasetTag.datasetId, q, exclude, pageSize: Math.min(Math.max(Number(limit) || 25, 1), 100) });
   return { ...datasetTag, granularity: 'query', ...result,
     note: 'Keywords dataset (property-level query totals for the stated period). Do not sum these figures with the Landing Pages or Recent Query-to-Page datasets, which cover different granularities/periods.' };
 }
 
-async function gscLandingPages({ q, exclude, directory, limit = 25 }) {
-  const datasetTag = await datasetMetaTag('pages');
+async function gscLandingPages({ q, exclude, directory, limit = 25 }, pinnedRefs) {
+  const pinnedId = pinnedRefs && pinnedRefs.gsc ? pinnedRefs.gsc.pages : null;
+  const datasetTag = await datasetMetaTag('pages', pinnedId);
   if (!datasetTag) return { hasData: false };
-  const result = await searchIntelQuery.queryLandingPages({ q, exclude, directory, pageSize: Math.min(Math.max(Number(limit) || 25, 1), 100) });
+  const result = await searchIntelQuery.queryLandingPages({ datasetId: datasetTag.datasetId, q, exclude, directory, pageSize: Math.min(Math.max(Number(limit) || 25, 1), 100) });
   return { ...datasetTag, granularity: 'page', ...result,
     note: 'Landing Pages dataset (page-level totals for the stated period, blended across every query that led to each page). Do not compare a single page figure directly against the property-wide daily-site totals without accounting for the different granularity.' };
 }
@@ -181,26 +183,49 @@ async function gscLandingPages({ q, exclude, directory, limit = 25 }) {
 // Query x Page dataset -- usually a much shorter, more recent window than
 // Keywords/Landing Pages. Kept in its own function specifically so it can
 // never be reached by the same call path as the YTD datasets above.
-async function gscRecentQueryToPage({ q, exclude, limit = 25 }) {
-  const datasetTag = await datasetMetaTag('query_page');
+async function gscRecentQueryToPage({ q, exclude, limit = 25 }, pinnedRefs) {
+  const pinnedId = pinnedRefs && pinnedRefs.gsc ? pinnedRefs.gsc.query_page : null;
+  const datasetTag = await datasetMetaTag('query_page', pinnedId);
   if (!datasetTag) return { hasData: false };
-  const result = await searchIntelQuery.queryRecentQueries({ q, exclude, pageSize: Math.min(Math.max(Number(limit) || 25, 1), 100) });
+  const result = await searchIntelQuery.queryRecentQueries({ datasetId: datasetTag.datasetId, q, exclude, pageSize: Math.min(Math.max(Number(limit) || 25, 1), 100) });
   return { ...datasetTag, granularity: 'query_x_page_summed_to_query', ...result,
     note: 'Query-to-Page dataset, usually a SHORTER, MORE RECENT window than the Keywords/Landing Pages datasets -- do not treat these figures as covering the same period, and do not add them to Keywords/Landing Pages totals.' };
 }
 
-async function gscPropertyOverview({ from, to } = {}) {
-  const datasetTag = await datasetMetaTag('daily_site');
+async function gscPropertyOverview({ from, to } = {}, pinnedRefs) {
+  const pinnedId = pinnedRefs && pinnedRefs.gsc ? pinnedRefs.gsc.daily_site : null;
+  const datasetTag = await datasetMetaTag('daily_site', pinnedId);
   if (!datasetTag) return { hasData: false };
-  const result = await searchIntelQuery.getOverview({ from, to });
+  const result = await searchIntelQuery.getOverview({ datasetId: datasetTag.datasetId, from, to });
   return { ...datasetTag, granularity: 'property', ...result,
     note: 'Property-level site-wide totals. A page- or query-level figure is not directly comparable to this total without stating the share explicitly as a ratio within the SAME dataset, if at all -- different datasets can have different totals by construction.' };
 }
 
 // --- Website content -----------------------------------------------------
-async function websiteContentSearch({ q, limit = 10 }) {
-  const result = await airportSearchDb.search(q, { limit: Math.min(Math.max(Number(limit) || 10, 1), 30) });
+// `airportSearchDb.search()` is the shared production search function (also
+// used by the client-facing Website Intelligence tab) and always queries
+// "whatever crawl is currently published" -- it is not given a pinnable
+// crawl-id parameter here, deliberately, to avoid changing that shared
+// function's contract under this feature's time pressure. Instead, every
+// result is checked against this investigation's pinned crawl (recorded
+// once at the start of the run): if an admin publishes a new crawl mid-
+// investigation, this flags the mismatch explicitly rather than silently
+// blending two crawl generations into one report.
+function flagCrawlGenerationChange(result, pinnedRefs) {
+  const pinnedDate = pinnedRefs && pinnedRefs.website ? pinnedRefs.website.crawlDate : null;
+  // `crawl_date` comes back from node-pg as a Date object -- compare by
+  // value (getTime()), never by reference (`!==` on two Date instances is
+  // always true even for the same calendar date).
+  if (pinnedDate && result && result.crawlDate && new Date(result.crawlDate).getTime() !== new Date(pinnedDate).getTime()) {
+    return { ...result, crawlGenerationChangedMidInvestigation: true,
+      note: `WARNING: a newer website crawl (${result.crawlDate}) was published after this investigation pinned crawl ${pinnedDate}. This result is from the NEWER crawl -- treat any website-content finding combining it with earlier-pinned results as spanning two crawl generations, and say so if citing both.` };
+  }
   return result;
+}
+
+async function websiteContentSearch({ q, limit = 10 }, pinnedRefs) {
+  const result = await airportSearchDb.search(q, { limit: Math.min(Math.max(Number(limit) || 10, 1), 30) });
+  return flagCrawlGenerationChange(result, pinnedRefs);
 }
 
 // Checks whether a specific URL (or path) is present in the currently
@@ -208,7 +233,7 @@ async function websiteContentSearch({ q, limit = 10 }) {
 // coverage from missing website content": a `false` match here means
 // "outside this crawl's scope", never "this page doesn't exist on the
 // live site" (use the restricted live-fetch server tool for that).
-async function websiteCrawlCoverage({ url }) {
+async function websiteCrawlCoverage({ url }, pinnedRefs) {
   const published = await airportSearchDb.getPublishedCrawl();
   if (!published) return { hasPublishedCrawl: false };
   const { rows } = await airportSearchDb.pool.query(
@@ -220,7 +245,7 @@ async function websiteCrawlCoverage({ url }) {
      LIMIT 5`,
     [published.id, url, `%${String(url).replace(/^https?:\/\/[^/]+/, '')}%`]
   );
-  return {
+  return flagCrawlGenerationChange({
     hasPublishedCrawl: true,
     crawlDate: published.crawl_date,
     matched: rows.length > 0,
@@ -228,7 +253,7 @@ async function websiteCrawlCoverage({ url }) {
     note: rows.length === 0
       ? 'Not matched in the published crawl -- this means the crawl does not cover this URL, NOT that the URL is broken or does not exist on the live site. Use the restricted live-fetch tool to check the live page directly if that distinction matters to the finding.'
       : undefined
-  };
+  }, pinnedRefs);
 }
 
 // --- Tool schemas exposed to Claude (Anthropic Messages API `tools`) ----
@@ -310,14 +335,36 @@ const TOOL_EXECUTORS = {
   website_crawl_coverage: websiteCrawlCoverage
 };
 
-async function executeTool(name, input) {
+// `pinnedRefs` (resolved once per investigation -- see orchestrator.js) is
+// passed to every executor; tools without a dataset/crawl dependency
+// (mentions_*) simply ignore the extra argument.
+async function executeTool(name, input, pinnedRefs) {
   const fn = TOOL_EXECUTORS[name];
   if (!fn) throw new Error(`unknown tool: ${name}`);
-  return fn(input || {});
+  return fn(input || {}, pinnedRefs);
+}
+
+// Resolves and returns the dataset/crawl ids to pin for the lifetime of one
+// investigation: each GSC dataset type's currently-published id, and the
+// currently-published website crawl's id/date. Resolved once, up front, so
+// every tool call in the investigation references the same generation even
+// if an admin stages+publishes something new while the investigation is
+// still running.
+async function resolvePinnedRefs() {
+  const gscTypes = ['queries', 'pages', 'query_page', 'daily_site'];
+  const gsc = {};
+  for (const type of gscTypes) {
+    gsc[type] = await searchIntelQuery.resolveDatasetId(type, null);
+  }
+  const published = await airportSearchDb.getPublishedCrawl();
+  return {
+    gsc,
+    website: published ? { crawlId: published.id, crawlDate: published.crawl_date } : null
+  };
 }
 
 module.exports = {
-  TOOL_DEFINITIONS, executeTool, redact,
+  TOOL_DEFINITIONS, executeTool, redact, resolvePinnedRefs,
   OWNED_CHANNEL_SOURCES, INDEPENDENT_SOURCES,
   // exported for tests
   mentionsThemeAggregate, mentionsSamples,

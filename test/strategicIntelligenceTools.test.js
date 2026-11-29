@@ -145,6 +145,51 @@ describe('Strategic Intelligence retrieval tools + schema (DB-backed)', { skip }
     assert.equal(Number(recent.results[0].clicks), 50);
   });
 
+  test('pinned dataset/crawl refs keep one investigation on one generation even if an admin publishes a newer one mid-run', async () => {
+    const pinnedRefs = await tools.resolvePinnedRefs();
+    assert.ok(pinnedRefs.gsc.queries, 'should have pinned the queries dataset published in the fixtures');
+    assert.ok(pinnedRefs.website, 'should have pinned the published crawl');
+    assert.equal(new Date(pinnedRefs.website.crawlDate).toISOString().slice(0, 10), '2026-11-27');
+
+    // Simulate an admin publishing a newer Queries dataset mid-investigation.
+    const newerBatch = await searchIntelDb.createBatch({ filename: 'queries-newer.xlsx' });
+    const newerDatasetId = await searchIntelDb.stageDataset({ batchId: newerBatch, datasetType: 'queries', periodStart: '2026-01-01', periodEnd: '2026-11-29', rowCount: 1 });
+    await searchIntelDb.publishDataset(newerDatasetId);
+    await searchIntelDb.bulkInsertQueries(newerDatasetId, [{ query: 'melbourne airport parking', clicks: 29783, impressions: 500000, ctr: 0.06, avgPosition: 3 }]);
+
+    // A call carrying the ORIGINAL pinned refs must still see the ORIGINAL
+    // dataset's figures, not the one just published.
+    const pinned = await tools.gscKeywords({ q: 'parking' }, pinnedRefs);
+    assert.equal(pinned.datasetId, pinnedRefs.gsc.queries);
+    assert.equal(Number(pinned.results[0].clicks), 500, 'pinned call must not pick up the newer dataset published after the investigation started');
+
+    // A call with no pinned refs (e.g. outside any investigation) still
+    // resolves to the latest published dataset, unaffected by pinning.
+    const unpinned = await tools.gscKeywords({ q: 'parking' });
+    assert.equal(unpinned.datasetId, newerDatasetId);
+    assert.equal(Number(unpinned.results[0].clicks), 29783);
+
+    // Simulate an admin publishing a newer website crawl mid-investigation.
+    const newerCrawlId = await airportDb.stageCrawl({ site: 'melbourneairport.com.au', crawlDate: '2026-11-29', filename: 'test2.zip' });
+    await airportDb.insertPage({ crawlId: newerCrawlId, url: 'https://www.melbourneairport.com.au/parking-deals', title: 'Parking Deals', headings: 'Parking Deals', bodyText: 'Subscribe for parking deals and offers' });
+    await airportDb.finalizeStagedCrawlCounts(newerCrawlId, { pagesCount: 1, skippedCount: 0, unresolvedCount: 0, skipReasons: [] });
+    await airportDb.publishCrawl(newerCrawlId);
+
+    // website_content_search always hits "whichever crawl is published now"
+    // (it shares the production search() function) -- but when a pinned
+    // investigation sees that the crawl generation moved on since it
+    // started, the result must say so explicitly rather than silently
+    // blending generations.
+    const websiteResult = await tools.websiteContentSearch({ q: 'parking deals' }, pinnedRefs);
+    assert.equal(websiteResult.crawlGenerationChangedMidInvestigation, true);
+    assert.match(websiteResult.note, /newer website crawl/i);
+
+    // Re-publish the original fixture crawl's date-bearing state is not
+    // restored -- subsequent tests in this file only rely on dataset
+    // behaviour already exercised above, not on crawl identity, so no
+    // cleanup of the newer crawl/dataset rows is required here.
+  });
+
   test('website_crawl_coverage distinguishes a real match from "outside crawl scope" (never "broken")', async () => {
     const matched = await tools.websiteCrawlCoverage({ url: 'https://www.melbourneairport.com.au/parking-deals' });
     assert.equal(matched.matched, true);
