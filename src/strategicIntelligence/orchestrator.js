@@ -149,12 +149,29 @@ function getClient() {
   return new Anthropic({ apiKey });
 }
 
-async function runToolCall(investigationId, seq, toolUseBlock, iteration) {
+// `datasetRefs` is mutated in place with every GSC dataset id / website
+// crawl date actually touched during the run -- this is what "source
+// dataset and crawl-generation references" in a completed investigation's
+// row is populated from, so a later audit can say exactly which published
+// generation of each dataset a report's figures came from.
+function recordDatasetRef(datasetRefs, resultPayload) {
+  if (resultPayload && resultPayload.datasetId && resultPayload.datasetType) {
+    datasetRefs.gsc[resultPayload.datasetId] = {
+      datasetType: resultPayload.datasetType, periodStart: resultPayload.periodStart, periodEnd: resultPayload.periodEnd
+    };
+  }
+  if (resultPayload && resultPayload.crawlDate) {
+    datasetRefs.website = { crawlDate: resultPayload.crawlDate };
+  }
+}
+
+async function runToolCall(investigationId, seq, toolUseBlock, iteration, datasetRefs) {
   await siDb.appendEvent(investigationId, seq, 'tool_call', { toolName: toolUseBlock.name, payload: { iteration, input: toolUseBlock.input } });
   let resultPayload;
   let isError = false;
   try {
     resultPayload = await executeTool(toolUseBlock.name, toolUseBlock.input);
+    recordDatasetRef(datasetRefs, resultPayload);
   } catch (err) {
     isError = true;
     resultPayload = { error: String(err.message || err) };
@@ -243,6 +260,7 @@ async function runInvestigation(investigationId) {
   // request rather than via a sliding mid-conversation message, since that
   // placement is guaranteed valid regardless of what else happened that turn.
   const serverToolEvidenceNotes = [];
+  const datasetRefs = { gsc: {}, website: null };
   // The first user message is a cache breakpoint too (alongside the system
   // prompt) -- it never changes once set, so from the second turn onward
   // every request's "system + tool definitions + initial brief" prefix is
@@ -330,7 +348,7 @@ async function runInvestigation(investigationId) {
       }
       seq += 2;
       toolCallCount += 1;
-      toolResults.push(await runToolCall(investigationId, seq - 1, block, iteration));
+      toolResults.push(await runToolCall(investigationId, seq - 1, block, iteration, datasetRefs));
     }
     messages.push({ role: 'user', content: toolResults });
     if (iteration === config.maxIterations - 1) loopExitReason = 'max_iterations_reached';
@@ -376,7 +394,7 @@ async function runInvestigation(investigationId) {
     aiReport: validatedReport,
     model: config.model,
     promptVersion: PROMPT_VERSION,
-    datasetRefs: investigation.dataset_refs || {},
+    datasetRefs: { gsc: Object.entries(datasetRefs.gsc).map(([datasetId, meta]) => ({ datasetId: Number(datasetId), ...meta })), website: datasetRefs.website },
     durationMs: Date.now() - startedAt
   });
   return { status: 'completed', usage, estimatedCostUsd: finalCost, loopExitReason, iterationsUsed, toolCallCount };
