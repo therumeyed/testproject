@@ -166,14 +166,17 @@ function render() {
 }
 
 function applyProductTabVisibility() {
-  // Admin-only preview: the whole Strategic Intelligence tab is invisible
-  // to the client role, not just the investigation-creation form inside
-  // it -- a client reaching here via a stale/guessed ?tab= URL param is
-  // bounced back to Mentions rather than shown an empty shell. The server
-  // independently 404s the client-tier routes regardless of this.
+  // Paused (not removed): Strategic Intelligence is hidden from the product
+  // entirely, for every role including admin, while the approach gets
+  // rethought -- the backend/schema/data are untouched (nothing deleted),
+  // so this is reversible by changing one line, not a rebuild, whenever
+  // it's picked back up. A client (or admin) reaching here via a stale/
+  // guessed ?tab= URL param is bounced back to Mentions rather than shown
+  // an empty shell. The admin API routes remain reachable directly if
+  // ever needed, but there is no UI entry point to them.
   const strategicTabButton = document.querySelector('.ptab[data-tab="strategic-intelligence"]');
-  if (strategicTabButton) strategicTabButton.hidden = !stIsAdmin();
-  if (state.tab === 'strategic-intelligence' && !stIsAdmin()) state.tab = 'mentions';
+  if (strategicTabButton) strategicTabButton.hidden = true;
+  if (state.tab === 'strategic-intelligence') state.tab = 'mentions';
 
   document.getElementById('mentionsTab').hidden = state.tab !== 'mentions';
   document.getElementById('wiTab').hidden = state.tab !== 'website-intelligence';
