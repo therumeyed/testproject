@@ -417,6 +417,52 @@ app.get('/api/mentions', requireClient, async (req, res) => {
   res.json({ total: countRes.rows[0].total, page, pageSize, results: dataRes.rows });
 });
 
+// Full CSV export of every recorded mention -- deliberately separate from
+// /api/mentions above rather than an "export everything currently filtered"
+// mode of it: that endpoint defaults to the last 14 days and excludes
+// discarded (relevant = false) mentions, which is right for the dashboard
+// view but wrong for "give me everything that's ever been recorded". With
+// no query params at all, this returns every row, every column except
+// raw_data (the original per-source API payload -- doesn't serialize
+// sensibly into flat CSV; ask if you need it too, it's a straightforward
+// separate JSON export of id+raw_data). Optional from/to/source/sentiment/
+// category/relevantOnly params narrow it the same way the dashboard does,
+// for a filtered export later if wanted.
+app.get('/api/mentions/export', requireClient, async (req, res) => {
+  const conditions = [];
+  const params = [];
+  if (req.query.from) { params.push(new Date(req.query.from).toISOString()); conditions.push(`first_seen_at >= $${params.length}`); }
+  if (req.query.to) { params.push(new Date(req.query.to).toISOString()); conditions.push(`first_seen_at < $${params.length}`); }
+  if (req.query.source) { params.push(req.query.source); conditions.push(`source = $${params.length}`); }
+  if (req.query.sentiment) { params.push(req.query.sentiment); conditions.push(`sentiment = $${params.length}`); }
+  if (req.query.category) { params.push(req.query.category); conditions.push(`COALESCE(category, 'unclassified') = $${params.length}`); }
+  if (req.query.relevantOnly === 'true') conditions.push(`relevant IS DISTINCT FROM false`);
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+
+  const { rows } = await pool.query(
+    `SELECT id, source, external_id, url, title, snippet, author, posted_at, first_seen_at, created_at,
+            sentiment, severity, sentiment_reason, alerted_at, relevant,
+            COALESCE(category, 'unclassified') AS category, category_confidence, category_source
+     FROM mentions ${where}
+     ORDER BY first_seen_at DESC`,
+    params
+  );
+  const cols = [
+    'id', 'source', 'external_id', 'url', 'title', 'snippet', 'author', 'posted_at', 'first_seen_at', 'created_at',
+    'sentiment', 'severity', 'sentiment_reason', 'alerted_at', 'relevant', 'category', 'category_confidence', 'category_source'
+  ];
+  const csvEscape = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  // posted_at/first_seen_at/created_at/alerted_at are TIMESTAMPTZ (a moment
+  // in time, not a calendar day like crawl_date elsewhere) -- full ISO 8601
+  // rather than dateOnly()'s YYYY-MM-DD, and explicit rather than relying on
+  // csvEscape's String(v) fallback, which would print a Date's verbose
+  // toString() instead.
+  const fmt = (v) => (v instanceof Date ? v.toISOString() : v);
+  const lines = [cols.join(',')].concat(rows.map((r) => cols.map((c) => csvEscape(fmt(r[c]))).join(',')));
+  res.set('Content-Type', 'text/csv').set('Content-Disposition', 'attachment; filename="melair-mentions-export.csv"');
+  res.send(lines.join('\n'));
+});
+
 // Word cloud: most-used non-generic/non-domain words across the currently
 // filtered mentions' title+snippet -- reuses the same parseFilters/buildWhere
 // pipeline as /api/mentions and /api/analytics so it always matches whatever

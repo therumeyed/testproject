@@ -149,4 +149,28 @@ describe('combined filters + aggregate reconciliation (DB-backed, real server)',
     const a = await (await fetch(`${BASE}/api/analytics?days=14`, { headers: authHeaders })).json();
     assert.equal(a.total, 5);
   });
+
+  test('/api/mentions/export with no params returns every row ever recorded -- including the irrelevant one and ones outside the default 14-day window', async () => {
+    const res = await fetch(`${BASE}/api/mentions/export`, { headers: authHeaders });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /text\/csv/);
+    const csv = await res.text();
+    const lines = csv.trim().split('\n');
+    const header = lines[0];
+    assert.equal(header, 'id,source,external_id,url,title,snippet,author,posted_at,first_seen_at,created_at,sentiment,severity,sentiment_reason,alerted_at,relevant,category,category_confidence,category_source');
+    // all 8 fixture rows (a1-a8): a6 (relevant=false) and a7/a8 (outside the
+    // 14-day window /api/mentions and /api/analytics default to) are NOT
+    // excluded here -- this route's whole point is "everything", unfiltered.
+    assert.equal(lines.length, 1 + 8);
+    assert.ok(csv.includes('"a6"'), 'the irrelevant mention must still be in a full export');
+    assert.ok(csv.includes('"a7"') && csv.includes('"a8"'), 'mentions outside the default 14-day window must still be in a full export');
+  });
+
+  test('/api/mentions/export respects optional filters (e.g. category) the same way /api/mentions does', async () => {
+    const res = await fetch(`${BASE}/api/mentions/export?category=parking`, { headers: authHeaders });
+    const csv = await res.text();
+    const dataLines = csv.trim().split('\n').slice(1);
+    // a1, a2, a3, a6 (relevant=false, but relevantOnly wasn't requested), a7
+    assert.equal(dataLines.length, 5);
+  });
 });

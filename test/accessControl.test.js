@@ -24,7 +24,7 @@ const CLIENT_PASSWORD = 'test-client-password';
 const SESSION_SECRET = 'test-session-secret';
 
 const CLIENT_ROUTES = [
-  '/api/mentions', '/api/analytics', '/api/word-cloud', '/api/trends',
+  '/api/mentions', '/api/mentions/export', '/api/analytics', '/api/word-cloud', '/api/trends',
   '/api/airport-search/search', '/api/airport-search/architecture', '/api/airport-search/inventory',
   '/api/search-intelligence/overview', '/api/search-intelligence/keywords', '/api/search-intelligence/pages',
   '/api/search-intelligence/url-matching-report', '/api/strategic-intelligence/investigations'
