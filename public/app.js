@@ -821,6 +821,13 @@ function wireEvents() {
 
   document.getElementById('exportBtn').addEventListener('click', exportCsv);
 
+  // Every mention ever recorded, no filters, no pagination cap -- distinct
+  // from the "Export" button above, which only exports the currently
+  // filtered/visible page (capped at 200 rows server-side).
+  document.getElementById('mentionsExportAllBtn').addEventListener('click', () => {
+    downloadWithAuth('/api/mentions/export', `melair-mentions-export-${new Date().toISOString().slice(0, 10)}.csv`);
+  });
+
   document.querySelectorAll('.seg button[data-trend]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.trendMode = btn.dataset.trend;
